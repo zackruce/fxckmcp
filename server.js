@@ -2371,6 +2371,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204);
     return res.end();
   }
+  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/favicon.ico') {
+    res.writeHead(204);
+    return res.end();
+  }
 
   try {
     const isAdminRoute = url.pathname === '/' || url.pathname === '/dashboard' || url.pathname.startsWith('/api/');

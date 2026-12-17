@@ -227,6 +227,11 @@ async function main() {
       assert.strictEqual(r2.status, 404);
     });
 
+    await test('GET and HEAD /favicon.ico return 204 without auth', async () => {
+      assert.strictEqual((await req('GET', '/favicon.ico')).status, 204);
+      assert.strictEqual((await req('HEAD', '/favicon.ico')).status, 204);
+    });
+
     await test('Dashboard HTML serves loopback-only, sets strict CSP/anti-framing headers, and extracts admin secret', async () => {
       const r = await req('GET', '/');
       assert.strictEqual(r.status, 200);
