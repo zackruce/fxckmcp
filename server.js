@@ -2471,10 +2471,9 @@ const server = http.createServer(async (req, res) => {
         method: 'S256'
       });
       const consentHtml = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize FxckMcp</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090b10;color:#eef2ff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:20px}.box{width:100%;max-width:440px;background:#111520;border:1px solid #252c40;border-radius:14px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.4)}h1{margin:0 0 8px;font-size:19px}p{margin:0 0 16px;font-size:13px;color:#8b95b3}dl{margin:0 0 16px;background:#090b10;border:1px solid #252c40;border-radius:10px;padding:12px;font-size:12.5px}dt{color:#8b95b3;font-size:11px;text-transform:uppercase;margin-top:8px}dt:first-child{margin-top:0}dd{margin:2px 0 0;font-family:ui-monospace,monospace;word-break:break-all;color:#22d3ee}label{display:block;font-size:12.5px;font-weight:600;margin-bottom:6px}input[type=password]{width:100%;box-sizing:border-box;background:#090b10;border:1px solid #3a4566;border-radius:8px;padding:10px;color:#eef2ff;font-family:ui-monospace,monospace;font-size:13px;margin-bottom:14px}.row{display:flex;gap:10px}button{flex:1;cursor:pointer;padding:10px 14px;border-radius:8px;font-weight:600;font-size:13px;border:1px solid #3a4566;background:#171c2b;color:#eef2ff}button.primary{background:linear-gradient(135deg,#7c5cff,#5b3df5);border-color:transparent;color:#fff}</style></head><body><div class="box"><h1>Authorize FxckMcp Access</h1><p>An application is requesting OAuth 2.1 access to your local FxckMcp bridge. Enter your FxckMcp server token to approve.</p><dl><dt>Client ID</dt><dd>${escHtml(clientId)}</dd><dt>Redirect URI</dt><dd>${escHtml(redirectUri)}</dd><dt>Scope</dt><dd>${escHtml(scope)}</dd></dl><form method="POST" action="/oauth/authorize"><input type="hidden" name="nonce" value="${escHtml(nonce)}"><label for="ownerToken">Owner Server Token</label><input id="ownerToken" name="token" type="password" required autocomplete="off" placeholder="Paste your FxckMcp server token"><div class="row"><button type="submit" name="action" value="deny">Deny</button><button type="submit" name="action" value="approve" class="primary">Approve</button></div></form></div></body></html>`;
-      // Chrome applies form-action to the whole redirect chain, so the consent
-      // form's 302 to the client's redirect_uri is blocked unless that origin
-      // is listed too. redirectUri was validated against the registered
-      // client's redirect_uris above, so only its origin is added.
+      // Chrome applies form-action to the whole redirect chain, so include both
+      // the validated redirect_uri origin and https: for downstream hops
+      // (e.g. oauth-redirect.googleusercontent.com -> gemini.google.com).
       const redirectOrigin = new URL(redirectUri).origin;
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -2482,7 +2481,7 @@ const server = http.createServer(async (req, res) => {
         'X-Frame-Options': 'DENY',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; frame-ancestors 'none'`
+        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin} https:; frame-ancestors 'none'`
       });
       return res.end(consentHtml);
     }
