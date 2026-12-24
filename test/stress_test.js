@@ -1214,13 +1214,15 @@ async function main() {
     });
 
     await test('v2.0.0 Interactive process REPL (interact_with_process) & OS process tools (list_processes, kill_process)', async () => {
-      // Coding preset is currently active from earlier test
+      // Coding preset (jailed, shell ON) is currently active from earlier test
       const repl = await mcpPost({
         jsonrpc: '2.0', id: 2040, method: 'tools/call',
         params: { name: 'start_job', arguments: { command: 'node -e "process.stdin.setEncoding(\'utf8\'); process.stdout.write(\'READY> \'); process.stdin.on(\'data\', d => process.stdout.write(\'ECHO:\' + d.trim() + \'\\nREADY> \'));"' } }
       });
       assert.strictEqual(repl.json.result.isError, false);
       const jobId = repl.json.result.content[0].text.match(/Started (job-\d+)/)[1];
+      const jobPidMatch = repl.json.result.content[0].text.match(/pid\s+(\d+)/i);
+      const jobPid = jobPidMatch ? Number(jobPidMatch[1]) : null;
 
       const i1 = await mcpPost({
         jsonrpc: '2.0', id: 2041, method: 'tools/call',
@@ -1229,23 +1231,45 @@ async function main() {
       assert.strictEqual(i1.json.result.isError, false);
       assert(i1.json.result.content[0].text.includes('ECHO:hello_repl'), `Expected REPL echo, got: ${i1.json.result.content[0].text}`);
 
-      await mcpPost({ jsonrpc: '2.0', id: 2042, method: 'tools/call', params: { name: 'stop_job', arguments: { id: jobId } } });
+      // In jailed coding preset, list_processes only lists active FxckMcp-managed jobs
+      const lpJailed = await mcpPost({ jsonrpc: '2.0', id: 20420, method: 'tools/call', params: { name: 'list_processes', arguments: { limit: 25 } } });
+      assert.strictEqual(lpJailed.json.result.isError, false);
+      assert(lpJailed.json.result.content[0].text.includes(jobId), `Expected managed job ${jobId} in jailed list_processes, got: ${lpJailed.json.result.content[0].text}`);
 
-      const lp = await mcpPost({ jsonrpc: '2.0', id: 2043, method: 'tools/call', params: { name: 'list_processes', arguments: { filter: 'node', limit: 25 } } });
-      assert.strictEqual(lp.json.result.isError, false);
-      assert(lp.json.result.content[0].text.includes('node'));
-
-      // kill_process safety: blocks PID 1 & self
-      const k1 = await mcpPost({ jsonrpc: '2.0', id: 2044, method: 'tools/call', params: { name: 'kill_process', arguments: { pid: 1 } } });
-      assert.strictEqual(k1.json.result.isError, true);
-
-      // Spawn a dummy sleep child and kill it via kill_process
+      // Spawn a dummy external process: jailed kill_process MUST block killing external host PIDs
       const dummy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
       try {
+        const kExtJailed = await mcpPost({ jsonrpc: '2.0', id: 20421, method: 'tools/call', params: { name: 'kill_process', arguments: { pid: dummy.pid } } });
+        assert.strictEqual(kExtJailed.json.result.isError, true, 'Jailed kill_process must reject external host PID');
+
+        // Jailed kill_process succeeds on our own managed job PID (or stop_job if pid wasn't parsed)
+        if (jobPid) {
+          const kManaged = await mcpPost({ jsonrpc: '2.0', id: 20422, method: 'tools/call', params: { name: 'kill_process', arguments: { pid: jobPid } } });
+          assert.strictEqual(kManaged.json.result.isError, false, `Expected jailed kill_process to kill managed job PID ${jobPid}: ${kManaged.json.result.content[0].text}`);
+        } else {
+          await mcpPost({ jsonrpc: '2.0', id: 2042, method: 'tools/call', params: { name: 'stop_job', arguments: { id: jobId } } });
+        }
+
+        // Switch to fullpc (skipJail: true) to verify host-wide list_processes and kill_process
+        const setFull = await req('POST', '/api/settings', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { readOnly: false, disableShell: false, skipJail: true } });
+        assert.strictEqual(setFull.status, 200);
+
+        const lp = await mcpPost({ jsonrpc: '2.0', id: 2043, method: 'tools/call', params: { name: 'list_processes', arguments: { filter: 'node', limit: 25 } } });
+        assert.strictEqual(lp.json.result.isError, false);
+        assert(lp.json.result.content[0].text.includes('node'));
+
+        // kill_process safety: blocks PID 1 & self & parent PID even in fullpc
+        const k1 = await mcpPost({ jsonrpc: '2.0', id: 2044, method: 'tools/call', params: { name: 'kill_process', arguments: { pid: 1 } } });
+        assert.strictEqual(k1.json.result.isError, true);
+        const kParent = await mcpPost({ jsonrpc: '2.0', id: 20441, method: 'tools/call', params: { name: 'kill_process', arguments: { pid: process.pid } } });
+        assert.strictEqual(kParent.json.result.isError, true, 'kill_process must protect server parent PID');
+
         const kDummy = await mcpPost({ jsonrpc: '2.0', id: 2045, method: 'tools/call', params: { name: 'kill_process', arguments: { pid: dummy.pid } } });
         assert.strictEqual(kDummy.json.result.isError, false);
       } finally {
         try { dummy.kill('SIGKILL'); } catch {}
+        // Restore coding preset (jailed, shell ON) for subsequent tests
+        await req('POST', '/api/settings', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { readOnly: false, disableShell: false, skipJail: false } });
       }
     });
 
@@ -1371,6 +1395,375 @@ async function main() {
       const { renderAppHtml } = require(path.join(ROOT, 'lib', 'mcp-apps'));
       const histHtml = renderAppHtml('ui://fxckmcp/tool-history', { history: [{ tool: 'read_file', ok: true, ms: 3, ts: '2026-12-15T12:00:00.000Z' }] });
       assert(histHtml && !histHtml.includes('T12:00:00.000Z'), 'MCP Apps tool-history should format timestamps in local time');
+    });
+
+    await test('v2.1.0 Sol 1: CLI/server port validation & SSE tokenized URL', async () => {
+      const badPortCli = spawnSync(process.execPath, [path.join(ROOT, 'fxckmcp.js'), 'start', '--port', 'abc'], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, FXCKMCP_HOME: HOME_DIR, FXCKMCP_LOG_DIR: LOG_DIR }
+      });
+      assert.notStrictEqual(badPortCli.status, 0, 'CLI must reject non-numeric --port');
+      const highPortCli = spawnSync(process.execPath, [path.join(ROOT, 'fxckmcp.js'), 'start', '--port', '99999'], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, FXCKMCP_HOME: HOME_DIR, FXCKMCP_LOG_DIR: LOG_DIR }
+      });
+      assert.notStrictEqual(highPortCli.status, 0, 'CLI must reject out-of-range --port');
+      const zeroPortSrv = spawnSync(process.execPath, [path.join(ROOT, 'server.js'), '--port', '0', PROJECT_DIR], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, FXCKMCP_HOME: HOME_DIR, FXCKMCP_LOG_DIR: LOG_DIR }
+      });
+      assert.notStrictEqual(zeroPortSrv.status, 0, 'server.js must reject --port 0');
+
+      const urlRun = spawnSync(process.execPath, [path.join(ROOT, 'fxckmcp.js'), 'url'], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, FXCKMCP_HOME: HOME_DIR, FXCKMCP_LOG_DIR: LOG_DIR }
+      });
+      assert.strictEqual(urlRun.status, 0, urlRun.stderr);
+      assert(/\/sse\?token=[0-9a-f]{16,}/.test(urlRun.stdout), `Expected /sse?token=<token> in fxckmcp url output, got: ${urlRun.stdout}`);
+    });
+
+    await test('v2.1.0 Sol 2: Policy engine, default secret denylist, safeCommands & dry_run', async () => {
+      // Shell is currently OFF, writes ON, jailed
+      const envFile = path.join(PROJECT_DIR, '.env');
+      const pemFile = path.join(PROJECT_DIR, 'cert.pem');
+      const keyFile = path.join(PROJECT_DIR, 'id_rsa');
+      fs.writeFileSync(envFile, 'API_SECRET=super_secret_env_val_12345\n', 'utf8');
+      fs.writeFileSync(pemFile, '-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n', 'utf8');
+      fs.writeFileSync(keyFile, 'OPENSSH PRIVATE KEY\n', 'utf8');
+
+      try {
+        // Default denylist blocks read_file, read_files, get_file_info, find_files, search_files
+        const rEnv = await mcpPost({ jsonrpc: '2.0', id: 3001, method: 'tools/call', params: { name: 'read_file', arguments: { path: '.env' } } });
+        assert.strictEqual(rEnv.json.result.isError, true, '.env must be blocked by default secret denylist');
+        const rPem = await mcpPost({ jsonrpc: '2.0', id: 3002, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'cert.pem' } } });
+        assert.strictEqual(rPem.json.result.isError, true, '*.pem must be blocked by default secret denylist');
+        const rKey = await mcpPost({ jsonrpc: '2.0', id: 3003, method: 'tools/call', params: { name: 'get_file_info', arguments: { path: 'id_rsa' } } });
+        assert.strictEqual(rKey.json.result.isError, true, 'id_rsa must be blocked by get_file_info');
+        const rBatch = await mcpPost({ jsonrpc: '2.0', id: 3004, method: 'tools/call', params: { name: 'read_files', arguments: { paths: ['.env', 'sample.txt'] } } });
+        assert(!rBatch.json.result.content[0].text.includes('super_secret_env_val_12345'), 'read_files must not leak .env');
+        const rSearch = await mcpPost({ jsonrpc: '2.0', id: 3005, method: 'tools/call', params: { name: 'search_files', arguments: { query: 'super_secret_env_val_12345' } } });
+        assert(!rSearch.json.result.content[0].text.includes('super_secret_env_val_12345'), 'search_files must not leak .env');
+        const rFind = await mcpPost({ jsonrpc: '2.0', id: 3006, method: 'tools/call', params: { name: 'find_files', arguments: { pattern: '.env' } } });
+        assert(!rFind.json.result.content[0].text.includes('.env'), 'find_files must filter out .env');
+
+        // dry_run: true returns unified diff preview without mutating disk
+        const dryTarget = path.join(PROJECT_DIR, 'dry-test.txt');
+        fs.writeFileSync(dryTarget, 'alpha\nbeta\ngamma\n', 'utf8');
+        const drWrite = await mcpPost({ jsonrpc: '2.0', id: 3007, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'dry-test.txt', content: 'alpha\nBETA\ngamma\n', dry_run: true } } });
+        assert.strictEqual(drWrite.json.result.isError, false);
+        assert(drWrite.json.result.content[0].text.includes('[dry_run]') && drWrite.json.result.content[0].text.includes('-beta') && drWrite.json.result.content[0].text.includes('+BETA'));
+        assert.strictEqual(fs.readFileSync(dryTarget, 'utf8'), 'alpha\nbeta\ngamma\n', 'dry_run write_file must not modify disk');
+
+        const drEdit = await mcpPost({ jsonrpc: '2.0', id: 3008, method: 'tools/call', params: { name: 'edit_file', arguments: { path: 'dry-test.txt', old_text: 'beta', new_text: 'BETA2', dry_run: true } } });
+        assert.strictEqual(drEdit.json.result.isError, false);
+        assert(drEdit.json.result.content[0].text.includes('[dry_run]') && drEdit.json.result.content[0].text.includes('+BETA2'));
+        assert.strictEqual(fs.readFileSync(dryTarget, 'utf8'), 'alpha\nbeta\ngamma\n', 'dry_run edit_file must not modify disk');
+
+        const drMulti = await mcpPost({ jsonrpc: '2.0', id: 3009, method: 'tools/call', params: { name: 'multi_edit_file', arguments: { path: 'dry-test.txt', edits: [{ old_text: 'alpha', new_text: 'ALPHA' }], dry_run: true } } });
+        assert.strictEqual(drMulti.json.result.isError, false);
+        assert(drMulti.json.result.content[0].text.includes('[dry_run]'));
+        assert.strictEqual(fs.readFileSync(dryTarget, 'utf8'), 'alpha\nbeta\ngamma\n', 'dry_run multi_edit_file must not modify disk');
+
+        const drMove = await mcpPost({ jsonrpc: '2.0', id: 3010, method: 'tools/call', params: { name: 'move_file', arguments: { source: 'dry-test.txt', destination: 'dry-moved.txt', dry_run: true } } });
+        assert.strictEqual(drMove.json.result.isError, false);
+        assert(drMove.json.result.content[0].text.includes('[dry_run]') && fs.existsSync(dryTarget) && !fs.existsSync(path.join(PROJECT_DIR, 'dry-moved.txt')));
+
+        const drDel = await mcpPost({ jsonrpc: '2.0', id: 3011, method: 'tools/call', params: { name: 'delete_file', arguments: { path: 'dry-test.txt', dry_run: true } } });
+        assert.strictEqual(drDel.json.result.isError, false);
+        assert(drDel.json.result.content[0].text.includes('[dry_run]') && fs.existsSync(dryTarget));
+
+        // Write policy.json with allowPaths, denyPaths, denyTools, writeRules, safeCommands
+        const policyPath = path.join(HOME_DIR, 'policy.json');
+        fs.writeFileSync(policyPath, JSON.stringify({
+          allowPaths: ['.env'],
+          denyPaths: ['secret-custom/**'],
+          denyTools: ['get_system_info'],
+          writeRules: { allow: ['dry-test.txt'] },
+          safeCommands: ['echo', 'node -v']
+        }, null, 2), 'utf8');
+
+        // allowPaths overrides default .env denylist
+        const rEnvAllow = await mcpPost({ jsonrpc: '2.0', id: 3012, method: 'tools/call', params: { name: 'read_file', arguments: { path: '.env' } } });
+        assert.strictEqual(rEnvAllow.json.result.isError, false, 'allowPaths must override default denylist');
+        assert(rEnvAllow.json.result.content[0].text.includes('super_secret_env_val_12345'));
+
+        // denyTools blocks get_system_info
+        const rDenyTool = await mcpPost({ jsonrpc: '2.0', id: 3013, method: 'tools/call', params: { name: 'get_system_info', arguments: {} } });
+        assert.strictEqual(rDenyTool.json.result.isError, true, 'denyTools must block get_system_info');
+
+        // writeRules blocks writing to unallowed path
+        const rWriteBlock = await mcpPost({ jsonrpc: '2.0', id: 3014, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'not-allowed.txt', content: 'x' } } });
+        assert.strictEqual(rWriteBlock.json.result.isError, true, 'writeRules must block non-matching write path');
+
+        // safeCommands executes even when shell is OFF, but rejects metacharacters
+        const rSafeOk = await mcpPost({ jsonrpc: '2.0', id: 3015, method: 'tools/call', params: { name: 'execute_command', arguments: { command: 'echo safe_hello' } } });
+        assert.strictEqual(rSafeOk.json.result.isError, false, `safeCommands should run when shell is OFF: ${rSafeOk.json.result.content[0].text}`);
+        assert(rSafeOk.json.result.content[0].text.includes('safe_hello'));
+
+        const rSafeMeta = await mcpPost({ jsonrpc: '2.0', id: 3016, method: 'tools/call', params: { name: 'execute_command', arguments: { command: 'echo safe_hello && echo injected' } } });
+        assert.strictEqual(rSafeMeta.json.result.isError, true, 'safeCommands must reject shell metacharacters');
+
+        // AI cannot edit policy.json even if skipJail were on (unit check on policy engine)
+        const { createPolicyEngine } = require(path.join(ROOT, 'lib', 'policy'));
+        const pe = createPolicyEngine(HOME_DIR);
+        assert.strictEqual(pe.isProtectedControlFile(policyPath), true);
+        assert.strictEqual(pe.isProtectedControlFile(path.join(HOME_DIR, 'workspaces.json')), true);
+      } finally {
+        try { fs.unlinkSync(path.join(HOME_DIR, 'policy.json')); } catch {}
+        try { fs.unlinkSync(envFile); } catch {}
+        try { fs.unlinkSync(pemFile); } catch {}
+        try { fs.unlinkSync(keyFile); } catch {}
+        try { fs.unlinkSync(path.join(PROJECT_DIR, 'dry-test.txt')); } catch {}
+      }
+    });
+
+    await test('v2.1.0 Sol 3: Named workspace mounts & per-session jail isolation', async () => {
+      const wsADir = path.join(TMP_BASE, 'ws-alpha');
+      const wsBDir = path.join(TMP_BASE, 'ws-beta');
+      fs.mkdirSync(wsADir, { recursive: true });
+      fs.mkdirSync(wsBDir, { recursive: true });
+      fs.writeFileSync(path.join(wsADir, 'marker.txt'), 'ALPHA_WS_CONTENT\n', 'utf8');
+      fs.writeFileSync(path.join(wsBDir, 'marker.txt'), 'BETA_WS_CONTENT\n', 'utf8');
+
+      // Register via REST API
+      const addA = await req('POST', '/api/workspaces', {
+        headers: { 'x-fxckmcp-admin': adminSecret },
+        body: { name: 'alpha', path: wsADir, readOnly: true, shellEnabled: false }
+      });
+      assert.strictEqual(addA.status, 200, addA.text);
+      const addB = await req('POST', '/api/workspaces', {
+        headers: { 'x-fxckmcp-admin': adminSecret },
+        body: { name: 'beta', path: wsBDir, readOnly: false, shellEnabled: false }
+      });
+      assert.strictEqual(addB.status, 200, addB.text);
+
+      // Unknown workspace returns 400
+      const badWs = await mcpPost({ jsonrpc: '2.0', id: 3100, method: 'ping' }, {}, '/mcp?workspace=nonexistent');
+      assert.strictEqual(badWs.status, 400);
+
+      // Concurrent sessions bound to alpha and beta stay strictly isolated
+      const [resA, resB] = await Promise.all([
+        mcpPost({ jsonrpc: '2.0', id: 3101, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'marker.txt' } } }, {}, '/mcp?workspace=alpha'),
+        mcpPost({ jsonrpc: '2.0', id: 3102, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'marker.txt' } } }, { 'X-FxckMcp-Workspace': 'beta' }, '/mcp')
+      ]);
+      assert.strictEqual(resA.json.result.isError, false);
+      assert.strictEqual(resB.json.result.isError, false);
+      assert(resA.json.result.content[0].text.includes('ALPHA_WS_CONTENT'));
+      assert(resB.json.result.content[0].text.includes('BETA_WS_CONTENT'));
+
+      // Per-workspace readOnly override: alpha blocks writes, beta allows writes
+      const writeA = await mcpPost({ jsonrpc: '2.0', id: 3103, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'new.txt', content: 'nope' } } }, {}, '/mcp?workspace=alpha');
+      assert.strictEqual(writeA.json.result.isError, true, 'alpha workspace with readOnly:true must block write_file');
+      const writeB = await mcpPost({ jsonrpc: '2.0', id: 3104, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'new.txt', content: 'yes' } } }, {}, '/mcp?workspace=beta');
+      assert.strictEqual(writeB.json.result.isError, false, 'beta workspace with readOnly:false must allow write_file');
+
+      // select_workspace (list & switch) over SSE session
+      const sseWs = await openSse('/sse?workspace=alpha');
+      assert.strictEqual(sseWs.status, 200);
+      const ep = await sseWs.waitForEvent('endpoint');
+      const lw = await mcpPost({ jsonrpc: '2.0', id: 3105, method: 'tools/call', params: { name: 'select_workspace', arguments: {} } }, {}, ep.data);
+      assert.strictEqual(lw.status, 202);
+      const lwMsg = await sseWs.waitForEvent('message');
+      const lwJson = JSON.parse(lwMsg.data);
+      assert(lwJson.result.content[0].text.includes('alpha') && lwJson.result.content[0].text.includes('beta'));
+      sseWs.close();
+
+      // CLI workspace subcommand smoke check
+      const wsCli = spawnSync(process.execPath, [path.join(ROOT, 'fxckmcp.js'), 'workspace', 'list'], {
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, FXCKMCP_HOME: HOME_DIR, FXCKMCP_LOG_DIR: LOG_DIR }
+      });
+      assert.strictEqual(wsCli.status, 0, wsCli.stderr);
+      assert(wsCli.stdout.includes('alpha') && wsCli.stdout.includes('beta'));
+
+      // Clean up workspaces
+      await req('DELETE', '/api/workspaces/alpha', { headers: { 'x-fxckmcp-admin': adminSecret } });
+      await req('DELETE', '/api/workspaces/beta', { headers: { 'x-fxckmcp-admin': adminSecret } });
+    });
+
+    await test('v2.1.0 Sol 4: Per-project history isolation, metadata-only logs & search session isolation', async () => {
+      // Check per-project history file exists under HOME_DIR/history/ and does NOT contain secret payloads
+      const histDir = path.join(HOME_DIR, 'history');
+      assert(fs.existsSync(histDir), 'Expected per-project history directory');
+      const histFiles = fs.readdirSync(histDir).filter((f) => f.endsWith('.jsonl'));
+      assert(histFiles.length >= 1, 'Expected at least one per-project .jsonl history file');
+
+      // Write a file with a unique secret string and verify history file stores metadata only
+      const secretPayload = 'UNIQUE_HISTORY_SECRET_998877';
+      await mcpPost({ jsonrpc: '2.0', id: 3201, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'hist-meta.txt', content: secretPayload } } });
+      const combinedHist = histFiles.map((f) => fs.readFileSync(path.join(histDir, f), 'utf8')).join('\n');
+      assert(!combinedHist.includes(secretPayload), 'Tool history JSONL must not persist raw write_file content');
+
+      // Secret scrubbing unit check
+      const { scrubErrorSecrets } = require(path.join(ROOT, 'lib', 'safety'));
+      const scrubbed = scrubErrorSecrets('Failed with Bearer abcdef1234567890 and ghp_1234567890abcdef1234567890abcdef1234 and fxapr_deadbeef');
+      assert(!scrubbed.includes('abcdef1234567890') && !scrubbed.includes('ghp_123456') && !scrubbed.includes('fxapr_deadbeef'));
+
+      // Search session random ID format & cross-project isolation
+      const ss = await mcpPost({ jsonrpc: '2.0', id: 3202, method: 'tools/call', params: { name: 'start_search', arguments: { query: 'line_', file_pattern: 'sample.txt', max_results: 5 } } });
+      assert.strictEqual(ss.json.result.isError, false);
+      const sidMatch = ss.json.result.content[0].text.match(/srch_[0-9a-f]{16,}/);
+      assert(sidMatch, `Expected random srch_<hex> session ID, got: ${ss.json.result.content[0].text}`);
+
+      // Switch project to a temp dir and verify old search session is invalidated
+      const altProj = path.join(TMP_BASE, 'alt-proj');
+      fs.mkdirSync(altProj, { recursive: true });
+      const sw1 = await req('POST', '/api/set-project', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { path: altProj } });
+      assert.strictEqual(sw1.status, 200);
+      const stale = await mcpPost({ jsonrpc: '2.0', id: 3203, method: 'tools/call', params: { name: 'get_more_search_results', arguments: { search_id: sidMatch[0], offset: 0, limit: 5 } } });
+      assert.strictEqual(stale.json.result.isError, true, 'Search session from previous project must be rejected after project switch');
+
+      // Restore original project dir
+      await req('POST', '/api/set-project', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { path: PROJECT_DIR } });
+      try { fs.unlinkSync(path.join(PROJECT_DIR, 'hist-meta.txt')); } catch {}
+    });
+
+    await test('v2.1.0 Sol 5: Shell parser bypasses, interactive shell guard, stdin guard & scoped approval tokens', async () => {
+      // Enable shell (coding preset) for command safety tests
+      await req('POST', '/api/settings', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { readOnly: false, disableShell: false, skipJail: false } });
+
+      try {
+        // Quoted/escaped/subshell/eval/interpreter bypasses must be blocked
+        const bypassCmds = [
+          'r"m" -rf /',
+          'r\\m -rf /',
+          'bash -c "rm -rf /"',
+          'echo $(rm -rf /)',
+          'node -e "require(\'fs\').rmSync(\'/\', { recursive: true, force: true })"',
+          'python3 -c "import shutil; shutil.rmtree(\'/\')"'
+        ];
+        for (const cmd of bypassCmds) {
+          const r = await mcpPost({ jsonrpc: '2.0', id: 3301, method: 'tools/call', params: { name: 'execute_command', arguments: { command: cmd } } });
+          assert.strictEqual(r.json.result.isError, true, `Expected parser to block bypass command: ${cmd}`);
+        }
+
+        // start_job must block spawning an interactive shell
+        const badShellJob = await mcpPost({ jsonrpc: '2.0', id: 3302, method: 'tools/call', params: { name: 'start_job', arguments: { command: 'sh' } } });
+        assert.strictEqual(badShellJob.json.result.isError, true, 'start_job must block interactive shell');
+
+        // interact_with_process must block dangerous stdin
+        const repl = await mcpPost({
+          jsonrpc: '2.0', id: 3303, method: 'tools/call',
+          params: { name: 'start_job', arguments: { command: 'node -e "process.stdin.resume()"' } }
+        });
+        assert.strictEqual(repl.json.result.isError, false);
+        const jobId = repl.json.result.content[0].text.match(/Started (job-\d+)/)[1];
+        const badStdin = await mcpPost({
+          jsonrpc: '2.0', id: 3304, method: 'tools/call',
+          params: { name: 'interact_with_process', arguments: { id: jobId, input: 'rm -rf /', wait_ms: 200 } }
+        });
+        assert.strictEqual(badStdin.json.result.isError, true, 'interact_with_process must block dangerous stdin');
+        await mcpPost({ jsonrpc: '2.0', id: 3305, method: 'tools/call', params: { name: 'stop_job', arguments: { id: jobId } } });
+
+        // Scoped approval token: token issued for execute_command must NOT work for start_job
+        const blk = await mcpPost({ jsonrpc: '2.0', id: 3306, method: 'tools/call', params: { name: 'execute_command', arguments: { command: 'rm -rf /' } } });
+        const reqId = blk.json.result.content[0].text.match(/apr_[0-9a-f]+/)[0];
+        const apr = await req('POST', '/api/approve-command', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { id: reqId } });
+        assert.strictEqual(apr.status, 200);
+        const wrongTool = await mcpPost({ jsonrpc: '2.0', id: 3307, method: 'tools/call', params: { name: 'start_job', arguments: { command: 'rm -rf /', approval_token: apr.json.token } } });
+        assert.strictEqual(wrongTool.json.result.isError, true, 'Approval token scoped to execute_command must not authorize start_job');
+      } finally {
+        await req('POST', '/api/settings', { headers: { 'x-fxckmcp-admin': adminSecret }, body: { readOnly: false, disableShell: true, skipJail: false } });
+      }
+    });
+
+    await test('v2.1.0 Sol 6: Shared JSON-RPC batch dispatch across HTTP, SSE & stdio', async () => {
+      // HTTP /mcp: valid batch, empty batch, non-object element, notification-only batch
+      const validBatch = await mcpPost([
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { jsonrpc: '2.0', id: 2, method: 'ping' }
+      ]);
+      assert.strictEqual(validBatch.status, 200);
+      assert(Array.isArray(validBatch.json) && validBatch.json.length === 2);
+
+      const emptyBatch = await mcpPost([]);
+      assert.strictEqual(emptyBatch.status, 400);
+      assert.strictEqual(emptyBatch.json.error.code, -32600);
+
+      const badElemBatch = await mcpPost([42, { jsonrpc: '2.0', id: 3, method: 'ping' }]);
+      assert.strictEqual(badElemBatch.status, 200);
+      assert.strictEqual(badElemBatch.json[0].error.code, -32600);
+      assert.deepStrictEqual(badElemBatch.json[1].result, {});
+
+      const notifBatch = await mcpPost([{ jsonrpc: '2.0', method: 'notifications/initialized' }]);
+      assert.strictEqual(notifBatch.status, 202);
+
+      // Stdio batch dispatch
+      const stdioBatchInput = [
+        JSON.stringify([{ jsonrpc: '2.0', id: 10, method: 'ping' }, { jsonrpc: '2.0', id: 11, method: 'ping' }]),
+        JSON.stringify([]),
+        JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }])
+      ].join('\n') + '\n';
+      const stdioBatch = spawnSync(process.execPath, [path.join(ROOT, 'server.js'), '--stdio', PROJECT_DIR], {
+        input: stdioBatchInput, encoding: 'utf8', timeout: 8000,
+        env: { ...process.env, FXCKMCP_HOME: HOME_DIR, FXCKMCP_LOG_DIR: LOG_DIR }
+      });
+      assert.strictEqual(stdioBatch.status, 0, stdioBatch.stderr);
+      const outLines = stdioBatch.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      assert.strictEqual(outLines.length, 2, 'Notification-only batch must produce no stdout line');
+      assert(Array.isArray(outLines[0]) && outLines[0].length === 2);
+      assert.strictEqual(outLines[1].error.code, -32600);
+    });
+
+    await test('v2.1.0 Sol 7 & 8: Deterministic search pagination, rust-bridge isolation & list_processes shell-off', async () => {
+      // Deterministic pagination across multiple windows
+      const s1 = await mcpPost({ jsonrpc: '2.0', id: 3401, method: 'tools/call', params: { name: 'start_search', arguments: { query: 'line_', file_pattern: 'sample.txt', max_results: 5 } } });
+      assert.strictEqual(s1.json.result.isError, false);
+      const sid = s1.json.result.content[0].text.match(/srch_[0-9a-f]+/)[0];
+      const p2 = await mcpPost({ jsonrpc: '2.0', id: 3402, method: 'tools/call', params: { name: 'get_more_search_results', arguments: { search_id: sid, offset: 5, limit: 5 } } });
+      assert.strictEqual(p2.json.result.isError, false);
+      assert(p2.json.result.content[0].text.includes('line_6:') && p2.json.result.content[0].text.includes('line_10:'), `Expected deterministic page 2 (line_6..line_10), got: ${p2.json.result.content[0].text}`);
+
+      // list_processes must be blocked when shell is OFF
+      const lpOff = await mcpPost({ jsonrpc: '2.0', id: 3403, method: 'tools/call', params: { name: 'list_processes', arguments: {} } });
+      assert.strictEqual(lpOff.json.result.isError, true, 'list_processes must be blocked when shell is OFF');
+
+      // rust-bridge instance exposes getWorkerPid and clears it on shutdown
+      const { createRustBridge } = require(path.join(ROOT, 'lib', 'rust-bridge'));
+      const testBridge = createRustBridge(ROOT);
+      assert.strictEqual(typeof testBridge.getWorkerPid, 'function');
+      testBridge.shutdown();
+      assert.strictEqual(testBridge.getWorkerPid(), null);
+    });
+
+    await test('v2.1.0 Sol 9: DOCX <w:t>-only edit & document memory budget unit checks', async () => {
+      const docs = require(path.join(ROOT, 'lib', 'documents'));
+      // Verify editDocxText rejects empty oldText
+      const docxBuf = docs.writeDocx('Hello w:p world');
+      assert.throws(() => docs.editDocxText(docxBuf, '', 'replacement'), /empty/i);
+      // Attempting to replace XML tag name "<w:t>" must NOT corrupt XML tags (should throw not found)
+      assert.throws(() => docs.editDocxText(docxBuf, '<w:t>', 'BROKEN'), /not found|No match/i);
+      // Valid text replacement inside <w:t> succeeds cleanly
+      const editedBuf = docs.editDocxText(docxBuf, 'Hello w:p world', 'Updated & <safe>');
+      assert(Buffer.isBuffer(editedBuf));
+      const readBack = docs.readDocx(editedBuf);
+      assert(readBack.markdown.includes('Updated & <safe>'), `Expected escaped XML text round-trip, got: ${readBack.markdown}`);
+    });
+
+    await test('v2.1.0 Sol 10, 11 & 12: Dashboard WAI-ARIA, HTTP 304 conditional polling & Approval UI', async () => {
+      // HTTP 304 conditional polling on /api/dashboard and /api/tools
+      const d1 = await req('GET', '/api/dashboard', { headers: { 'x-fxckmcp-admin': adminSecret } });
+      assert.strictEqual(d1.status, 200);
+      assert(d1.headers.etag, 'GET /api/dashboard must return ETag header');
+      const d2 = await req('GET', '/api/dashboard', { headers: { 'x-fxckmcp-admin': adminSecret, 'If-None-Match': d1.headers.etag } });
+      assert.strictEqual(d2.status, 304, `Expected 304 Not Modified on /api/dashboard, got ${d2.status}`);
+
+      const t1 = await req('GET', '/api/tools', { headers: { 'x-fxckmcp-admin': adminSecret } });
+      assert.strictEqual(t1.status, 200);
+      assert(t1.headers.etag, 'GET /api/tools must return ETag header');
+      const t2 = await req('GET', '/api/tools', { headers: { 'x-fxckmcp-admin': adminSecret, 'If-None-Match': t1.headers.etag } });
+      assert.strictEqual(t2.status, 304, `Expected 304 Not Modified on /api/tools, got ${t2.status}`);
+
+      // Dashboard HTML/JS contracts for WAI-ARIA, keyed DOM updates, and Approval UI
+      const dash = await req('GET', '/', { headers: { 'x-fxckmcp-admin': adminSecret } });
+      assert.strictEqual(dash.status, 200);
+      const html = dash.text;
+      assert(html.includes('role="tablist"'), 'Dashboard must declare role="tablist"');
+      assert(html.includes('bindTablistKeyboard'), 'Dashboard must include keyboard tablist handler');
+      assert(html.includes('aria-pressed='), 'Dashboard toggles must include aria-pressed');
+      assert(html.includes('role="group"'), 'Dashboard toggle/preset groups must declare role="group"');
+      assert(!html.includes('.tool-item.blocked{opacity:0.55') && !html.includes('.tool-item.blocked { opacity: 0.55'), 'Blocked tools must not use low-contrast opacity:0.55');
+      assert(html.includes('reconcileChildren'), 'Dashboard must use keyed reconcileChildren updates');
+      assert(html.includes('If-None-Match'), 'Dashboard polling must send If-None-Match');
+      assert(html.includes('document.hidden'), 'Dashboard polling must pause when document.hidden');
+      assert(html.includes('approvedTokensById'), 'Dashboard approval UI must persist approved tokens inline');
+      assert(html.includes('approval-cmd'), 'Dashboard approval UI must render full multiline commands');
+      assert(html.includes('Copy Token'), 'Dashboard approval UI must provide Copy Token button');
     });
 
     await test(`High-concurrency stress test (${bench.sseStreams} SSE streams + ${bench.totalRequests} parallel MCP calls)`, async () => {

@@ -120,107 +120,139 @@ pub fn run_search(params: &SearchParams) -> Result<Json, String> {
         .collect();
 
     let total_files_scanned = files.len();
-    let hard_cap = (params.offset + params.max_results).min(5000);
-    let scan_cap = hard_cap.saturating_add(1);
-    let match_count = AtomicUsize::new(0);
-    let results: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
+    let window_end = params.offset.saturating_add(params.max_results);
+    let need_matches = window_end.saturating_add(1);
 
     let num_threads = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
         .unwrap_or(4)
         .min(files.len().max(1));
 
-    let next_idx = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..num_threads {
-            s.spawn(|| {
-                let mut scratch = RegexScratch::default();
-                loop {
-                    if match_count.load(Ordering::Relaxed) >= scan_cap {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= files.len() {
-                        break;
-                    }
-                    let (ref abs, ref rel) = files[idx];
-                    let Ok(meta) = fs::metadata(abs) else { continue };
-                    if meta.len() > 4 * 1024 * 1024 {
-                        continue;
-                    }
-                    let Ok(bytes) = fs::read(abs) else { continue };
-                    // Binary check on first 8KB
-                    let check_len = bytes.len().min(8192);
-                    if bytes[..check_len].contains(&0) {
-                        continue;
-                    }
-                    let text = String::from_utf8_lossy(&bytes);
-                    let lines: Vec<&str> = text.split('\n').collect();
-                    let mut matched_idx = Vec::new();
-                    for (i, line) in lines.iter().enumerate() {
-                        if matcher.is_match(line, &mut scratch) {
-                            matched_idx.push(i);
-                            let prev = match_count.fetch_add(1, Ordering::Relaxed);
-                            if prev + 1 >= scan_cap {
-                                break;
+    struct FileHit {
+        idx: usize,
+        matched_idx: Vec<usize>,
+        lines: Vec<String>,
+    }
+
+    let mut total_matches_seen = 0usize;
+    let mut returned_matches = 0usize;
+    let mut has_more = false;
+    let mut output_lines: Vec<Json> = Vec::new();
+
+    let batch_size = (num_threads * 4).max(16);
+    let mut batch_start = 0usize;
+
+    while batch_start < files.len() && !has_more {
+        let batch_end = (batch_start + batch_size).min(files.len());
+        let batch_slice = &files[batch_start..batch_end];
+        let remaining_needed = need_matches.saturating_sub(total_matches_seen);
+        let batch_results: Mutex<Vec<FileHit>> = Mutex::new(Vec::new());
+        let next_local = AtomicUsize::new(0);
+        let threads_for_batch = num_threads.min(batch_slice.len().max(1));
+
+        std::thread::scope(|s| {
+            for _ in 0..threads_for_batch {
+                s.spawn(|| {
+                    let mut scratch = RegexScratch::default();
+                    loop {
+                        let local = next_local.fetch_add(1, Ordering::Relaxed);
+                        if local >= batch_slice.len() {
+                            break;
+                        }
+                        let global_idx = batch_start + local;
+                        let (ref abs, _) = batch_slice[local];
+                        let Ok(meta) = fs::metadata(abs) else { continue };
+                        if meta.len() > 4 * 1024 * 1024 {
+                            continue;
+                        }
+                        let Ok(bytes) = fs::read(abs) else { continue };
+                        let check_len = bytes.len().min(8192);
+                        if bytes[..check_len].contains(&0) {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        let lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+                        let mut matched_idx = Vec::new();
+                        for (i, line) in lines.iter().enumerate() {
+                            if matcher.is_match(line, &mut scratch) {
+                                matched_idx.push(i);
+                                if matched_idx.len() >= remaining_needed {
+                                    break;
+                                }
                             }
                         }
+                        if matched_idx.is_empty() {
+                            continue;
+                        }
+                        batch_results.lock().unwrap().push(FileHit {
+                            idx: global_idx,
+                            matched_idx,
+                            lines,
+                        });
                     }
-                if matched_idx.is_empty() {
-                    continue;
-                }
-                let mut file_hits = Vec::new();
+                });
+            }
+        });
+
+        let mut ordered = batch_results.into_inner().unwrap();
+        ordered.sort_by_key(|h| h.idx);
+
+        for hit in ordered {
+            let file_start = total_matches_seen;
+            let file_count = hit.matched_idx.len();
+            let file_end = file_start.saturating_add(file_count);
+
+            if file_end > params.offset && file_start < window_end {
+                let local_start = params.offset.saturating_sub(file_start);
+                let local_end = window_end.saturating_sub(file_start).min(file_count);
+                let selected = &hit.matched_idx[local_start..local_end];
+                let rel = &files[hit.idx].1;
+                returned_matches += selected.len();
+
                 if params.context_lines == 0 {
-                    for i in matched_idx {
-                        let trimmed = lines[i].trim();
+                    for &i in selected {
+                        let trimmed = hit.lines[i].trim();
                         let clipped: String = trimmed.chars().take(200).collect();
-                        file_hits.push(format!("{}:{}: {}", rel, i + 1, clipped));
+                        output_lines.push(Json::Str(format!("{}:{}: {}", rel, i + 1, clipped)));
                     }
                 } else {
-                    let match_set: BTreeSet<usize> = matched_idx.iter().copied().collect();
+                    let match_set: BTreeSet<usize> = selected.iter().copied().collect();
                     let mut emitted: BTreeSet<usize> = BTreeSet::new();
                     let mut last_line: isize = -2;
-                    for idx_m in matched_idx {
+                    for &idx_m in selected {
                         let start = idx_m.saturating_sub(params.context_lines);
-                        let end = (idx_m + params.context_lines).min(lines.len() - 1);
+                        let end = (idx_m + params.context_lines).min(hit.lines.len() - 1);
                         if last_line >= 0 && (start as isize) > last_line + 1 {
-                            file_hits.push("--".to_string());
+                            output_lines.push(Json::Str("--".to_string()));
                         }
                         for j in start..=end {
                             if !emitted.insert(j) {
                                 continue;
                             }
                             let sep = if match_set.contains(&j) { ':' } else { '-' };
-                            let clean = lines[j].trim_end_matches('\r');
+                            let clean = hit.lines[j].trim_end_matches('\r');
                             let clipped: String = clean.chars().take(200).collect();
-                            file_hits.push(format!("{}{}{}{} {}", rel, sep, j + 1, sep, clipped));
+                            output_lines.push(Json::Str(format!("{}{}{}{} {}", rel, sep, j + 1, sep, clipped)));
                             last_line = j as isize;
                         }
                     }
                 }
-                results.lock().unwrap().push((idx, file_hits));
-                }
-            });
+            }
+
+            total_matches_seen = file_end;
+            if total_matches_seen >= need_matches {
+                has_more = true;
+                break;
+            }
         }
-    });
 
-    let mut ordered = results.into_inner().unwrap();
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let mut flat: Vec<String> = Vec::new();
-    for (_, chunk) in ordered {
-        flat.extend(chunk);
+        batch_start = batch_end;
     }
-    let total_lines = flat.len();
-    let sliced: Vec<Json> = flat
-        .into_iter()
-        .skip(params.offset)
-        .take(params.max_results)
-        .map(Json::Str)
-        .collect();
-    let has_more = params.offset + sliced.len() < total_lines;
 
+    let total_lines = output_lines.len();
     Ok(obj([
-        ("lines", Json::Arr(sliced)),
+        ("lines", Json::Arr(output_lines)),
+        ("returned_matches", Json::Num(returned_matches as f64)),
         ("total_returned", Json::Num(total_lines as f64)),
         ("files_scanned", Json::Num(total_files_scanned as f64)),
         ("has_more", Json::Bool(has_more)),
@@ -325,3 +357,146 @@ pub fn build_tree(root: &Path, max_depth: usize, max_entries: usize) -> String {
         lines.join("\n")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fxckmcp_search_test_{}_{}", label, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn extract_lines(val: &Json) -> Vec<String> {
+        let Some(Json::Arr(arr)) = val.get("lines") else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|item| item.as_str().map(|s| s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn deterministic_parallel_search_and_pagination() {
+        let dir = make_temp_dir("det");
+        for i in 0..40 {
+            let file = dir.join(format!("file_{:02}.txt", i));
+            let content = format!(
+                "before_{i}\nneedle_hit_{i}_a\nmiddle_{i}\nneedle_hit_{i}_b\nafter_{i}\n"
+            );
+            fs::write(&file, content).unwrap();
+        }
+
+        let first = run_search(&SearchParams {
+            root: dir.clone(),
+            rel_base: dir.clone(),
+            query: "needle_hit_".to_string(),
+            regex: false,
+            case_insensitive: false,
+            file_pattern: None,
+            max_results: 15,
+            context_lines: 0,
+            offset: 0,
+        })
+        .unwrap();
+        let first_lines = extract_lines(&first);
+        assert_eq!(first_lines.len(), 15);
+        assert_eq!(first.get("returned_matches").and_then(|v| v.as_i64()), Some(15));
+        assert_eq!(first.get("has_more").and_then(|v| v.as_bool()), Some(true));
+
+        // Repeat multiple times to ensure determinism across parallel batches
+        for _ in 0..5 {
+            let again = run_search(&SearchParams {
+                root: dir.clone(),
+                rel_base: dir.clone(),
+                query: "needle_hit_".to_string(),
+                regex: false,
+                case_insensitive: false,
+                file_pattern: None,
+                max_results: 15,
+                context_lines: 0,
+                offset: 0,
+            })
+            .unwrap();
+            assert_eq!(extract_lines(&again), first_lines);
+        }
+
+        // Page 2 with offset=15
+        let second = run_search(&SearchParams {
+            root: dir.clone(),
+            rel_base: dir.clone(),
+            query: "needle_hit_".to_string(),
+            regex: false,
+            case_insensitive: false,
+            file_pattern: None,
+            max_results: 15,
+            context_lines: 0,
+            offset: 15,
+        })
+        .unwrap();
+        let second_lines = extract_lines(&second);
+        assert_eq!(second_lines.len(), 15);
+        assert_eq!(second.get("has_more").and_then(|v| v.as_bool()), Some(true));
+        assert_ne!(first_lines[0], second_lines[0]);
+        assert!(first_lines[0].starts_with("file_00.txt:2:"));
+        assert!(second_lines[0].starts_with("file_07.txt:4:"));
+
+        // Final page
+        let tail = run_search(&SearchParams {
+            root: dir.clone(),
+            rel_base: dir.clone(),
+            query: "needle_hit_".to_string(),
+            regex: false,
+            case_insensitive: false,
+            file_pattern: None,
+            max_results: 20,
+            context_lines: 0,
+            offset: 70,
+        })
+        .unwrap();
+        assert_eq!(tail.get("returned_matches").and_then(|v| v.as_i64()), Some(10));
+        assert_eq!(tail.get("has_more").and_then(|v| v.as_bool()), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_blocks_preserve_complete_after_context() {
+        let dir = make_temp_dir("ctx");
+        fs::write(
+            dir.join("a.txt"),
+            "line1\nMATCH_ONE\nline3\nline4\nline5\nMATCH_TWO\nline7\n",
+        )
+        .unwrap();
+
+        let res = run_search(&SearchParams {
+            root: dir.clone(),
+            rel_base: dir.clone(),
+            query: "MATCH_".to_string(),
+            regex: false,
+            case_insensitive: false,
+            file_pattern: None,
+            max_results: 1,
+            context_lines: 1,
+            offset: 0,
+        })
+        .unwrap();
+        let lines = extract_lines(&res);
+        // Should contain before-context (line1), match (MATCH_ONE), AND after-context (line3)
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("a.txt-1- line1"));
+        assert!(lines[1].contains("a.txt:2: MATCH_ONE"));
+        assert!(lines[2].contains("a.txt-3- line3"));
+        assert_eq!(res.get("returned_matches").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(res.get("has_more").and_then(|v| v.as_bool()), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
