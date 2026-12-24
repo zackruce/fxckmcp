@@ -34,13 +34,16 @@ const dns = require('dns');
 const net = require('net');
 const zlib = require('zlib');
 const { promisify } = require('util');
+const { AsyncLocalStorage } = require('async_hooks');
 const gzipAsync = promisify(zlib.gzip);
 const { DASHBOARD_HTML } = require('./dashboard');
 const { createRustBridge } = require('./lib/rust-bridge');
 const { detectImageMime, readDocx, writeDocx, editDocxText, readSpreadsheet, writeSpreadsheet, readPdf, writePdf } = require('./lib/documents');
-const { checkCommandSafety, createApprovalManager, createToolHistory } = require('./lib/safety');
+const { checkCommandSafety, isInteractiveShellCommand, createApprovalManager, createToolHistory } = require('./lib/safety');
 const { MCP_APP_MIME, APP_RESOURCES, renderAppHtml } = require('./lib/mcp-apps');
 const { compileRegex, compileGlob } = require('./lib/safe-matcher');
+const { createPolicyEngine, createUnifiedDiff } = require('./lib/policy');
+const { createWorkspaceRegistry } = require('./lib/workspaces');
 
 let VERSION = '2.0.5';
 try {
@@ -80,9 +83,23 @@ function argValue(name, fallback) {
   const i = args.indexOf(name);
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback;
 }
+function parsePort(raw, fallback = 9494) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    console.error(`Invalid port "${raw}": must be an integer between 1 and 65535.`);
+    process.exit(1);
+  }
+  const n = Number(str);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    console.error(`Invalid port "${raw}": must be an integer between 1 and 65535.`);
+    process.exit(1);
+  }
+  return n;
+}
 const fxckMcpHome = process.env.FXCKMCP_HOME || path.join(os.homedir(), '.fxckmcp');
 const BIND_HOST = argValue('--host', process.env.FXCKMCP_HOST || '127.0.0.1');
-const PORT = Number(argValue('--port', process.env.FXCKMCP_PORT || '9494'));
+const PORT = parsePort(argValue('--port', process.env.FXCKMCP_PORT || '9494'), 9494);
 let TOKEN = process.env.FXCKMCP_TOKEN || argValue('--token', '');
 
 // Fail closed: never run unauthenticated.
@@ -120,10 +137,36 @@ const positionalProject = args.find((a, idx) => {
 let projectRoot = path.resolve(positionalProject || process.env.FXCKMCP_PROJECT || process.cwd());
 let publicUrl = (process.env.FXCKMCP_PUBLIC_URL || '').replace(/\/+$/, '');
 
-// v2.0.0 modular engines: Rust acceleration worker, command approval tokens, JSONL tool history
+// v2.0.0 modular engines: Rust acceleration worker, command approval tokens, JSONL tool history, policy & workspaces
 const rustBridge = createRustBridge(__dirname, logEvent);
 const approvalMgr = createApprovalManager();
 const toolHistory = createToolHistory(fxckMcpHome);
+const policy = createPolicyEngine(fxckMcpHome);
+const workspaceRegistry = createWorkspaceRegistry(fxckMcpHome, () => projectRoot);
+const sessionContext = new AsyncLocalStorage();
+
+function getSessionWorkspace() {
+  const store = sessionContext.getStore();
+  if (!store || !store.workspaceName || store.workspaceName === 'default') return null;
+  return workspaceRegistry.get(store.workspaceName);
+}
+function getActiveProjectRoot() {
+  const ws = getSessionWorkspace();
+  return ws ? ws.root : projectRoot;
+}
+function getCanonicalProjectRoot() {
+  return realpathOrAncestor(getActiveProjectRoot());
+}
+function isEffectiveReadOnly() {
+  const ws = getSessionWorkspace();
+  if (ws && typeof ws.readOnly === 'boolean') return ws.readOnly;
+  return READ_ONLY;
+}
+function isEffectiveShellDisabled() {
+  const ws = getSessionWorkspace();
+  if (ws && typeof ws.shellEnabled === 'boolean') return !ws.shellEnabled;
+  return DISABLE_SHELL;
+}
 
 // ---------------------------------------------------------------------------
 // Tunnel manager — Cloudflare quick tunnel or Tailscale Funnel
@@ -254,17 +297,26 @@ function saveRecents() {
 }
 const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 10);
 
-function isAutostartInstalled() {
+let autostartCache = { value: false, checkedAt: 0 };
+const AUTOSTART_TTL_MS = 30000;
+function isAutostartInstalled(force = false) {
+  const now = Date.now();
+  if (!force && autostartCache.checkedAt && now - autostartCache.checkedAt < AUTOSTART_TTL_MS) {
+    return autostartCache.value;
+  }
+  let installed = false;
   try {
     if (process.platform === 'win32') {
       const startup = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'FxckMcp.vbs');
-      return fs.existsSync(startup);
+      installed = fs.existsSync(startup);
+    } else if (process.platform === 'darwin') {
+      installed = fs.existsSync(path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.fxckmcp.agent.plist'));
+    } else {
+      installed = fs.existsSync(path.join(os.homedir(), '.config', 'systemd', 'user', 'fxckmcp.service'));
     }
-    if (process.platform === 'darwin') {
-      return fs.existsSync(path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.fxckmcp.agent.plist'));
-    }
-    return fs.existsSync(path.join(os.homedir(), '.config', 'systemd', 'user', 'fxckmcp.service'));
-  } catch { return false; }
+  } catch { installed = false; }
+  autostartCache = { value: installed, checkedAt: now };
+  return installed;
 }
 
 // ---------------------------------------------------------------------------
@@ -351,8 +403,9 @@ function isOutsideRoot(root, candidate) {
 function resolveInProject(p) {
   const raw = String(p || '.');
   if (raw.includes('\0')) throw new Error('Invalid path: contains null byte');
-  const logicalRoot = path.resolve(projectRoot);
-  if (SKIP_JAIL) return path.resolve(logicalRoot, raw);
+  const activeRoot = getActiveProjectRoot();
+  const logicalRoot = path.resolve(activeRoot);
+  if (SKIP_JAIL && !getSessionWorkspace()) return path.resolve(logicalRoot, raw);
   const root = realpathOrAncestor(logicalRoot);
   let abs;
   if (path.isAbsolute(raw)) {
@@ -376,7 +429,7 @@ function resolveInProject(p) {
   return abs;
 }
 function assertNotGitInternal(abs) {
-  if (!DISABLE_SHELL) return;
+  if (!isEffectiveShellDisabled()) return;
   const resolved = realpathPreservingTail(abs);
   const segments = resolved.split(/[\\/]+/).filter(Boolean).map((s) => s.replace(/[. ]+$/, '').toLowerCase());
   if (segments.some((s) => s === '.git' || s === '.gitmodules' || s === '.gitattributes')) {
@@ -384,7 +437,7 @@ function assertNotGitInternal(abs) {
   }
 }
 function assertNoNestedGit(abs, depth = 0) {
-  if (!DISABLE_SHELL || depth > 8) return;
+  if (!isEffectiveShellDisabled() || depth > 8) return;
   let st;
   try { st = fs.lstatSync(abs); } catch { return; }
   if (!st.isDirectory()) return;
@@ -401,13 +454,47 @@ function assertNoNestedGit(abs, depth = 0) {
   }
 }
 function relOf(abs) {
-  const canonicalRoot = realpathOrAncestor(projectRoot);
+  const activeRoot = getActiveProjectRoot();
+  const canonicalRoot = realpathOrAncestor(activeRoot);
   let r = path.relative(canonicalRoot, abs);
   if (r.startsWith('..') || path.isAbsolute(r)) {
-    r = path.relative(projectRoot, abs);
+    r = path.relative(activeRoot, abs);
   }
   if (r.startsWith('..') || path.isAbsolute(r)) return abs.split(path.sep).join('/');
   return r === '' ? '.' : r.split(path.sep).join('/');
+}
+function assertPathReadAllowed(abs) {
+  const check = policy.isPathDenied(relOf(abs), abs);
+  if (check.denied) throw new Error(check.reason);
+}
+function assertPathWriteAllowed(abs) {
+  const check = policy.checkWritePath(relOf(abs), abs);
+  if (check.denied) throw new Error(check.reason);
+}
+function filterDeniedSearchLines(lines) {
+  const root = getCanonicalProjectRoot();
+  const out = [];
+  let lastKeptWasMatchBlock = false;
+  for (const line of lines) {
+    if (line === '--') {
+      if (lastKeptWasMatchBlock) out.push(line);
+      lastKeptWasMatchBlock = false;
+      continue;
+    }
+    const m = line.match(/^(.+?)([:-])(\d+)\2/);
+    if (m) {
+      const rel = m[1];
+      const abs = path.resolve(root, rel);
+      if (policy.isPathDenied(rel, abs).denied) {
+        lastKeptWasMatchBlock = false;
+        continue;
+      }
+    }
+    out.push(line);
+    lastKeptWasMatchBlock = true;
+  }
+  while (out.length && out[out.length - 1] === '--') out.pop();
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -478,10 +565,20 @@ function resolvePosixShell() {
 
 function spawnShell(command, interactive = false) {
   const stdinMode = interactive ? 'pipe' : 'ignore';
+  const cwd = getActiveProjectRoot();
   if (process.platform === 'win32') {
-    return spawn(command, [], { cwd: projectRoot, shell: true, windowsHide: true, stdio: [stdinMode, 'pipe', 'pipe'] });
+    return spawn(command, [], { cwd, shell: true, windowsHide: true, stdio: [stdinMode, 'pipe', 'pipe'] });
   }
-  return spawn(resolvePosixShell(), ['-c', command], { cwd: projectRoot, detached: true, stdio: [stdinMode, 'pipe', 'pipe'] });
+  return spawn(resolvePosixShell(), ['-c', command], { cwd, detached: true, stdio: [stdinMode, 'pipe', 'pipe'] });
+}
+
+function cleanupManagedJobs() {
+  for (const job of jobs.values()) {
+    if (job.status === 'running') {
+      killJob(job);
+      job.status = 'stopped';
+    }
+  }
 }
 
 function startJob(command) {
@@ -657,7 +754,7 @@ function buildTree(dir, maxDepth, maxEntries) {
 function resolveGitRelPath(p) {
   if (String(p).includes('\0')) throw new Error('Invalid path');
   const abs = resolveInProject(p);
-  const rel = path.relative(realpathOrAncestor(projectRoot), abs).split(path.sep).join('/');
+  const rel = path.relative(getCanonicalProjectRoot(), abs).split(path.sep).join('/');
   if (rel.startsWith('..') || path.isAbsolute(rel) || rel.startsWith(':')) {
     throw new Error(`Path escapes project folder: ${p}`);
   }
@@ -719,9 +816,10 @@ function runCommand(command, timeoutMs = 50000) {
 function runGit(gitArgs, timeoutMs = 30000) {
   const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
   const env = { ...process.env };
-  if (!SKIP_JAIL) env.GIT_CEILING_DIRECTORIES = path.dirname(realpathOrAncestor(projectRoot));
+  const activeRoot = getActiveProjectRoot();
+  if (!SKIP_JAIL || getSessionWorkspace()) env.GIT_CEILING_DIRECTORIES = path.dirname(realpathOrAncestor(activeRoot));
   return new Promise((resolve) => {
-    execFile('git', safeArgs, { cwd: projectRoot, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
+    execFile('git', safeArgs, { cwd: activeRoot, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
       if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine' });
       resolve({ exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0, output: ((stdout || '') + (stderr || '')).trim() });
     });
@@ -900,6 +998,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'number' }, end_line: { type: 'number' } }, required: ['path'] },
     run: async ({ path: p, start_line, end_line }) => {
       const abs = resolveInProject(p);
+      assertPathReadAllowed(abs);
       const st = fs.statSync(abs);
       const ext = path.extname(abs).toLowerCase();
 
@@ -982,6 +1081,7 @@ const TOOLS = [
       for (const p of list) {
         try {
           const abs = resolveInProject(p);
+          assertPathReadAllowed(abs);
           const ext = path.extname(abs).toLowerCase();
           if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) {
             const st = fs.statSync(abs);
@@ -1025,15 +1125,22 @@ const TOOLS = [
   },
   {
     name: 'write_file',
-    description: 'Create or overwrite a text file in the project folder.',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
+    description: 'Create or overwrite a text file in the project folder. Pass dry_run: true to preview a unified diff without modifying disk.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, dry_run: { type: 'boolean' } }, required: ['path', 'content'] },
     write: true,
-    run: ({ path: p, content }) => {
+    run: ({ path: p, content, dry_run }) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertPathWriteAllowed(abs);
+      const nextText = String(content ?? '');
+      if (dry_run) {
+        let prevText = '';
+        try { prevText = readTextFile(abs); } catch {}
+        return createUnifiedDiff(relOf(abs), prevText, nextText);
+      }
       fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, String(content ?? ''), 'utf8');
-      return `Wrote ${relOf(abs)} (${Buffer.byteLength(String(content ?? ''))} bytes)`;
+      fs.writeFileSync(abs, nextText, 'utf8');
+      return `Wrote ${relOf(abs)} (${Buffer.byteLength(nextText)} bytes)`;
     }
   },
   {
@@ -1044,6 +1151,7 @@ const TOOLS = [
     run: ({ files }) => (Array.isArray(files) ? files : []).map((f) => {
       const abs = resolveInProject(f.path);
       assertNotGitInternal(abs);
+      assertPathWriteAllowed(abs);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, String(f.content ?? ''), 'utf8');
       return `Wrote ${relOf(abs)}`;
@@ -1051,23 +1159,25 @@ const TOOLS = [
   },
   {
     name: 'edit_file',
-    description: 'Replace text in a file with automatic CRLF/LF line-ending normalization, optional expected_replacements count (default 1), and Rust-accelerated fuzzy Levenshtein closest-match hints if old_text is not found.',
+    description: 'Replace text in a file with automatic CRLF/LF line-ending normalization, optional expected_replacements count (default 1), optional dry_run: true diff preview, and Rust-accelerated fuzzy Levenshtein closest-match hints if old_text is not found.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string' },
         old_text: { type: 'string' },
         new_text: { type: 'string' },
-        expected_replacements: { type: 'number' }
+        expected_replacements: { type: 'number' },
+        dry_run: { type: 'boolean' }
       },
       required: ['path', 'old_text', 'new_text']
     },
     write: true,
-    run: async ({ path: p, old_text, new_text, expected_replacements }) => {
+    run: async ({ path: p, old_text, new_text, expected_replacements, dry_run }) => {
       if (typeof old_text !== 'string' || !old_text.length) throw new Error('old_text must be a non-empty string');
       if (typeof new_text !== 'string') throw new Error('new_text must be a string');
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertPathWriteAllowed(abs);
       const rawText = readTextFile(abs);
       const usesCrlf = rawText.includes('\r\n');
       const expected = Math.max(1, Math.floor(Number(expected_replacements) || 1));
@@ -1105,13 +1215,16 @@ const TOOLS = [
 
       let updated = targetText.split(needle).join(replacement);
       if (usesCrlf) updated = updated.replace(/\n/g, '\r\n');
+      if (dry_run) {
+        return createUnifiedDiff(relOf(abs), rawText, updated);
+      }
       fs.writeFileSync(abs, updated, 'utf8');
       return `Edited ${relOf(abs)} (${count} replacement${count === 1 ? '' : 's'}${usesCrlf ? ', preserved CRLF' : ''})`;
     }
   },
   {
     name: 'multi_edit_file',
-    description: 'Apply multiple exact text replacements to a single file atomically (with automatic CRLF/LF preservation). Validates every edit before writing so the file is never left half-edited.',
+    description: 'Apply multiple exact text replacements to a single file atomically (with automatic CRLF/LF preservation and optional dry_run: true diff preview). Validates every edit before writing so the file is never left half-edited.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1126,14 +1239,16 @@ const TOOLS = [
             },
             required: ['old_text', 'new_text']
           }
-        }
+        },
+        dry_run: { type: 'boolean' }
       },
       required: ['path', 'edits']
     },
     write: true,
-    run: ({ path: p, edits }) => {
+    run: ({ path: p, edits, dry_run }) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertPathWriteAllowed(abs);
       if (!Array.isArray(edits) || !edits.length) throw new Error('edits must be a non-empty array');
       if (edits.length > 100) throw new Error('Too many edits (max 100 per call)');
       const rawText = readTextFile(abs);
@@ -1151,25 +1266,33 @@ const TOOLS = [
         text = text.slice(0, first) + repl + text.slice(first + needle.length);
       }
       if (usesCrlf) text = text.replace(/\n/g, '\r\n');
+      if (dry_run) {
+        return createUnifiedDiff(relOf(abs), rawText, text);
+      }
       fs.writeFileSync(abs, text, 'utf8');
       return `Applied ${edits.length} atomic edit(s) to ${relOf(abs)}`;
     }
   },
   {
     name: 'delete_file',
-    description: 'Delete a file (or empty directory; pass recursive: true for non-empty directories) inside the project folder. Blocked in Read-Only mode and protected by the git internal write guard (including nested .git folders).',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean' } }, required: ['path'] },
+    description: 'Delete a file (or empty directory; pass recursive: true for non-empty directories) inside the project folder. Supports dry_run: true preview. Blocked in Read-Only mode and protected by the git internal write guard (including nested .git folders).',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean' }, dry_run: { type: 'boolean' } }, required: ['path'] },
     write: true,
-    run: ({ path: p, recursive }) => {
+    run: ({ path: p, recursive, dry_run }) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
-      if (path.resolve(abs) === path.resolve(projectRoot) || realpathOrAncestor(abs) === realpathOrAncestor(projectRoot)) {
+      assertPathWriteAllowed(abs);
+      const activeRoot = getActiveProjectRoot();
+      if (path.resolve(abs) === path.resolve(activeRoot) || realpathOrAncestor(abs) === getCanonicalProjectRoot()) {
         throw new Error('Refusing to delete the project root folder');
       }
       if (!fs.existsSync(abs)) throw new Error(`Path not found: ${p}`);
       const st = fs.lstatSync(abs);
+      if (st.isDirectory()) assertNoNestedGit(abs);
+      if (dry_run) {
+        return `[dry_run] Would delete ${st.isDirectory() ? (recursive ? 'directory recursively' : 'empty directory') : 'file'}: ${relOf(abs)}`;
+      }
       if (st.isDirectory()) {
-        assertNoNestedGit(abs);
         if (recursive) fs.rmSync(abs, { recursive: true, force: false });
         else fs.rmdirSync(abs);
       } else {
@@ -1180,19 +1303,24 @@ const TOOLS = [
   },
   {
     name: 'move_file',
-    description: 'Move or rename a file or folder inside the project folder. Both source and destination are jailed and protected by the git internal write guard (including nested .git folders).',
-    inputSchema: { type: 'object', properties: { source: { type: 'string' }, destination: { type: 'string' } }, required: ['source', 'destination'] },
+    description: 'Move or rename a file or folder inside the project folder. Supports dry_run: true preview. Both source and destination are jailed and protected by the git internal write guard (including nested .git folders).',
+    inputSchema: { type: 'object', properties: { source: { type: 'string' }, destination: { type: 'string' }, dry_run: { type: 'boolean' } }, required: ['source', 'destination'] },
     write: true,
-    run: ({ source, destination }) => {
+    run: ({ source, destination, dry_run }) => {
       const srcAbs = resolveInProject(source);
       const dstAbs = resolveInProject(destination);
       assertNotGitInternal(srcAbs);
       assertNotGitInternal(dstAbs);
-      if (realpathOrAncestor(srcAbs) === realpathOrAncestor(projectRoot)) {
+      assertPathWriteAllowed(srcAbs);
+      assertPathWriteAllowed(dstAbs);
+      if (realpathOrAncestor(srcAbs) === getCanonicalProjectRoot()) {
         throw new Error('Refusing to move the project root folder');
       }
       if (!fs.existsSync(srcAbs)) throw new Error(`Source not found: ${source}`);
       assertNoNestedGit(srcAbs);
+      if (dry_run) {
+        return `[dry_run] Would move ${relOf(srcAbs)} -> ${relOf(dstAbs)}`;
+      }
       fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
       try {
         fs.renameSync(srcAbs, dstAbs);
@@ -1246,15 +1374,18 @@ const TOOLS = [
     run: async ({ pattern, path: p, max_results }) => {
       const base = resolveInProject(p || '.');
       const limit = Math.max(1, Math.min(Number(max_results) || 200, 1000));
-      const rustFind = await rustBridge.tryCall('find_files', { root: base, rel_base: realpathOrAncestor(projectRoot), pattern: String(pattern || '*'), max_results: limit }, 10000);
+      const canonicalRoot = getCanonicalProjectRoot();
+      const rustFind = await rustBridge.tryCall('find_files', { root: base, rel_base: canonicalRoot, pattern: String(pattern || '*'), max_results: limit }, 10000);
       if (rustFind && Array.isArray(rustFind.files)) {
-        return rustFind.files.length ? rustFind.files.join('\n') : 'No files matched.';
+        const allowed = rustFind.files.filter((rel) => !policy.isPathDenied(rel, path.resolve(canonicalRoot, rel)).denied);
+        return allowed.length ? allowed.join('\n') : 'No files matched.';
       }
       const matchGlob = compileGlob(pattern);
       const files = fs.statSync(base).isDirectory() ? walkFiles(base) : [base];
       const matches = [];
       for (const f of files) {
         const rel = relOf(f);
+        if (policy.isPathDenied(rel, f).denied) continue;
         if (matchGlob(rel)) {
           matches.push(rel);
           if (matches.length >= limit) break;
@@ -1290,7 +1421,7 @@ const TOOLS = [
       // Prefer Rust multi-threaded linear-time NFA regex engine
       const rustRes = await rustBridge.tryCall('search', {
         root: base,
-        rel_base: realpathOrAncestor(projectRoot),
+        rel_base: getCanonicalProjectRoot(),
         query: q,
         regex: Boolean(regex),
         case_insensitive: Boolean(case_insensitive),
@@ -1300,7 +1431,8 @@ const TOOLS = [
         offset: 0
       }, 15000);
       if (rustRes && Array.isArray(rustRes.lines)) {
-        return rustRes.lines.length ? rustRes.lines.join('\n') : 'No matches.';
+        const safeLines = filterDeniedSearchLines(rustRes.lines);
+        return safeLines.length ? safeLines.join('\n') : 'No matches.';
       }
 
       // Pure-Node fallback with linear-time Thompson NFA regex & DP glob matcher
@@ -1321,6 +1453,7 @@ const TOOLS = [
       for (const f of files) {
         if (matchCount >= limit) break;
         const rel = relOf(f);
+        if (policy.isPathDenied(rel, f).denied) continue;
         if (fileMatcher && !fileMatcher(rel)) continue;
         try { if (fs.statSync(f).size > 2 * 1024 * 1024) continue; } catch { continue; }
         let text; try { text = readTextFile(f); } catch { continue; }
@@ -1382,24 +1515,32 @@ const TOOLS = [
       const base = resolveInProject(p || '.');
       const limit = Math.max(10, Math.min(Number(page_size) || 50, 500));
       const ctx = Math.max(0, Math.min(Math.floor(Number(context_lines) || 0), 5));
+      const canonicalRoot = getCanonicalProjectRoot();
+      const windowSize = 2000;
 
       let allLines = [];
       let filesScanned = 0;
+      let rustBacked = false;
+      let rustHasMore = false;
+      let rustNextOffset = 0;
       const rustRes = await rustBridge.tryCall('search', {
         root: base,
-        rel_base: realpathOrAncestor(projectRoot),
+        rel_base: canonicalRoot,
         query: q,
         regex: Boolean(regex),
         case_insensitive: Boolean(case_insensitive),
         file_pattern: file_pattern ? String(file_pattern) : '',
         context_lines: ctx,
-        max_results: 2000,
+        max_results: windowSize,
         offset: 0
       }, 20000);
 
       if (rustRes && Array.isArray(rustRes.lines)) {
-        allLines = rustRes.lines;
+        rustBacked = true;
+        allLines = filterDeniedSearchLines(rustRes.lines);
         filesScanned = rustRes.files_scanned || 0;
+        rustNextOffset = Number(rustRes.returned_matches) || rustRes.lines.length;
+        rustHasMore = Boolean(rustRes.has_more);
       } else {
         const textOut = await TOOLS.find((t) => t.name === 'search_files').run({
           query: q, path: p, regex, case_insensitive, file_pattern, context_lines: ctx, max_results: 500
@@ -1411,10 +1552,26 @@ const TOOLS = [
         const oldest = searchSessions.keys().next().value;
         if (oldest) searchSessions.delete(oldest);
       }
-      const searchId = `srch-${++searchSeq}`;
-      searchSessions.set(searchId, { id: searchId, query: q, lines: allLines, filesScanned, createdAt: Date.now() });
+      const searchId = 'srch_' + crypto.randomBytes(8).toString('hex');
+      searchSessions.set(searchId, {
+        id: searchId,
+        projectRoot: canonicalRoot,
+        query: q,
+        base,
+        regex: Boolean(regex),
+        caseInsensitive: Boolean(case_insensitive),
+        filePattern: file_pattern ? String(file_pattern) : '',
+        contextLines: ctx,
+        lines: allLines,
+        filesScanned,
+        rustBacked,
+        rustHasMore,
+        rustNextOffset,
+        windowSize,
+        createdAt: Date.now()
+      });
       const firstPage = allLines.slice(0, limit);
-      const hasMore = allLines.length > limit;
+      const hasMore = allLines.length > limit || rustHasMore;
       return JSON.stringify({
         search_id: searchId,
         total_matches: allLines.length,
@@ -1438,18 +1595,45 @@ const TOOLS = [
       },
       required: ['search_id']
     },
-    run: ({ search_id, offset = 0, limit = 50 }) => {
+    run: async ({ search_id, offset = 0, limit = 50 }) => {
       const sess = searchSessions.get(search_id);
-      if (!sess) throw new Error(`Unknown or stopped search_id: ${search_id}`);
+      if (!sess || sess.projectRoot !== getCanonicalProjectRoot()) {
+        throw new Error(`Unknown or stopped search_id: ${search_id}`);
+      }
       const off = Math.max(0, Math.floor(Number(offset) || 0));
       const lim = Math.max(1, Math.min(Math.floor(Number(limit) || 50), 500));
+
+      while (off + lim > sess.lines.length && sess.rustBacked && sess.rustHasMore) {
+        const nextRes = await rustBridge.tryCall('search', {
+          root: sess.base,
+          rel_base: sess.projectRoot,
+          query: sess.query,
+          regex: sess.regex,
+          case_insensitive: sess.caseInsensitive,
+          file_pattern: sess.filePattern,
+          context_lines: sess.contextLines,
+          max_results: sess.windowSize || 2000,
+          offset: sess.rustNextOffset
+        }, 20000);
+        if (!nextRes || !Array.isArray(nextRes.lines)) {
+          sess.rustHasMore = false;
+          break;
+        }
+        const safeNext = filterDeniedSearchLines(nextRes.lines);
+        const step = Number(nextRes.returned_matches) || nextRes.lines.length;
+        if (safeNext.length) sess.lines.push(...safeNext);
+        sess.rustNextOffset += step;
+        sess.rustHasMore = Boolean(nextRes.has_more) && step > 0;
+        if (step === 0) break;
+      }
+
       const slice = sess.lines.slice(off, off + lim);
       return JSON.stringify({
         search_id,
         total_matches: sess.lines.length,
         offset: off,
         returned: slice.length,
-        has_more: off + slice.length < sess.lines.length,
+        has_more: off + slice.length < sess.lines.length || sess.rustHasMore,
         results: slice
       }, null, 2);
     }
@@ -1459,8 +1643,12 @@ const TOOLS = [
     description: 'Release memory for a paginated search session created by start_search.',
     inputSchema: { type: 'object', properties: { search_id: { type: 'string' } }, required: ['search_id'] },
     run: ({ search_id }) => {
-      const existed = searchSessions.delete(search_id);
-      return existed ? `Stopped search session ${search_id}` : `Search session not found: ${search_id}`;
+      const sess = searchSessions.get(search_id);
+      if (!sess || sess.projectRoot !== getCanonicalProjectRoot()) {
+        return `Search session not found: ${search_id}`;
+      }
+      searchSessions.delete(search_id);
+      return `Stopped search session ${search_id}`;
     }
   },
   {
@@ -1469,6 +1657,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     run: ({ path: p }) => {
       const abs = resolveInProject(p);
+      assertPathReadAllowed(abs);
       const st = fs.statSync(abs);
       return JSON.stringify({ path: relOf(abs), type: st.isDirectory() ? 'directory' : 'file', size: st.size, modified: st.mtime.toISOString(), created: st.birthtime.toISOString() }, null, 2);
     }
@@ -1491,6 +1680,7 @@ const TOOLS = [
     },
     run: ({ path: p, outline_only, start_page, end_page, sheet, range, search }) => {
       const abs = resolveInProject(p);
+      assertPathReadAllowed(abs);
       const st = fs.statSync(abs);
       if (st.size > MAX_READ_BYTES) throw new Error('Document exceeds 25 MB limit');
       const ext = path.extname(abs).toLowerCase();
@@ -1531,11 +1721,13 @@ const TOOLS = [
     run: ({ path: p, markdown, text, content, title, sheets, old_text, new_text }) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertPathWriteAllowed(abs);
       const ext = path.extname(abs).toLowerCase();
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       let buf;
       if (ext === '.docx') {
         if (old_text !== undefined && new_text !== undefined) {
+          if (fs.statSync(abs).size > MAX_READ_BYTES) throw new Error('DOCX exceeds 25 MB limit');
           buf = editDocxText(fs.readFileSync(abs), old_text, new_text);
         } else {
           buf = writeDocx(markdown || text || content || '');
@@ -1565,11 +1757,12 @@ const TOOLS = [
     },
     shell: true,
     run: async ({ command, timeout_ms, approval_token }) => {
+      const scope = { tool: 'execute_command', projectRoot: getCanonicalProjectRoot() };
       const check = checkCommandSafety(command);
       if (check.blocked) {
-        const ok = approvalMgr.consumeToken(command, approval_token);
+        const ok = approvalMgr.consumeToken(command, approval_token, scope);
         if (!ok) {
-          const req = approvalMgr.requestApproval(command, check.reason);
+          const req = approvalMgr.requestApproval(command, check.reason, scope);
           throw new Error(
             `Blocked dangerous command (${check.ruleId}: ${check.reason}). Approval request ${req.id} created — ask the owner to approve it at http://127.0.0.1:${PORT}/ and pass the returned approval_token.`
           );
@@ -1583,16 +1776,20 @@ const TOOLS = [
   },
   {
     name: 'start_job',
-    description: 'Start a long-running or interactive background command (dev server, watcher, Python/Node/SQLite REPL). Returns a job id that can receive stdin via interact_with_process. Catastrophic commands require an approval_token from the owner dashboard.',
+    description: 'Start a long-running or interactive background command (dev server, watcher, Python/Node/SQLite REPL). Returns a job id that can receive stdin via interact_with_process. Catastrophic commands and interactive shells require an approval_token from the owner dashboard.',
     inputSchema: { type: 'object', properties: { command: { type: 'string' }, approval_token: { type: 'string' } }, required: ['command'] },
     shell: true,
     run: ({ command, approval_token }) => {
+      const scope = { tool: 'start_job', projectRoot: getCanonicalProjectRoot() };
       const check = checkCommandSafety(command);
-      if (check.blocked) {
-        const ok = approvalMgr.consumeToken(command, approval_token);
+      const interactiveShell = !check.blocked && isInteractiveShellCommand(command);
+      if (check.blocked || interactiveShell) {
+        const ruleId = check.blocked ? check.ruleId : 'interactive-shell';
+        const reason = check.blocked ? check.reason : 'Interactive shell session requires owner approval';
+        const ok = approvalMgr.consumeToken(command, approval_token, scope);
         if (!ok) {
-          const req = approvalMgr.requestApproval(command, check.reason);
-          throw new Error(`Blocked dangerous background command (${check.ruleId}: ${check.reason}). Approval request ${req.id} created — ask the owner to approve it at http://127.0.0.1:${PORT}/ and pass the returned approval_token.`);
+          const req = approvalMgr.requestApproval(command, reason, scope);
+          throw new Error(`Blocked dangerous background command (${ruleId}: ${reason}). Approval request ${req.id} created — ask the owner to approve it at http://127.0.0.1:${PORT}/ and pass the returned approval_token.`);
         }
       }
       const job = startJob(command);
@@ -1601,7 +1798,7 @@ const TOOLS = [
   },
   {
     name: 'interact_with_process',
-    description: 'Send stdin input to a running interactive background job (Python/Node/SQLite/SSH REPL) with automatic prompt detection and paginated output (supports negative offset for tailing).',
+    description: 'Send stdin input to a running interactive background job (Python/Node/SQLite/SSH REPL) with automatic prompt detection and paginated output (supports negative offset for tailing). Dangerous stdin payloads require an approval_token.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1610,18 +1807,32 @@ const TOOLS = [
         wait_ms: { type: 'number' },
         append_newline: { type: 'boolean' },
         offset: { type: 'number' },
-        limit: { type: 'number' }
+        limit: { type: 'number' },
+        approval_token: { type: 'string' }
       },
       required: ['id']
     },
     shell: true,
-    run: ({ id, input, wait_ms, append_newline, offset, limit }) =>
-      interactWithJob(id, input, {
+    run: ({ id, input, wait_ms, append_newline, offset, limit, approval_token }) => {
+      if (input !== undefined && input !== null && String(input).trim()) {
+        const rawInput = String(input);
+        const scope = { tool: 'interact_with_process', projectRoot: getCanonicalProjectRoot() };
+        const check = checkCommandSafety(rawInput);
+        if (check.blocked) {
+          const ok = approvalMgr.consumeToken(rawInput, approval_token, scope);
+          if (!ok) {
+            const req = approvalMgr.requestApproval(rawInput, check.reason, scope);
+            throw new Error(`Blocked dangerous stdin payload (${check.ruleId}: ${check.reason}). Approval request ${req.id} created — ask the owner to approve it at http://127.0.0.1:${PORT}/ and pass the returned approval_token.`);
+          }
+        }
+      }
+      return interactWithJob(id, input, {
         waitMs: wait_ms,
         appendNewline: append_newline !== false,
         offset: offset !== undefined ? offset : -120,
         limit: limit || 120
-      })
+      });
+    }
   },
   {
     name: 'job_status',
@@ -1675,7 +1886,7 @@ const TOOLS = [
   },
   {
     name: 'list_processes',
-    description: 'List running OS processes with PID, name, memory (MB), and command line (Rust-accelerated direct /proc reader on Linux, cross-platform on macOS/Windows).',
+    description: 'List running processes (requires Shell to be enabled). In jailed mode, lists only FxckMcp-managed jobs; in Full PC mode (--dangerously-skip-jail), lists host OS processes with PID, name, memory, and command line.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1683,8 +1894,21 @@ const TOOLS = [
         limit: { type: 'number' }
       }
     },
+    shell: true,
     run: async ({ filter, limit }) => {
       const lim = Math.max(1, Math.min(Number(limit) || 80, 300));
+      const f = filter ? String(filter).toLowerCase() : '';
+      if (!SKIP_JAIL || getSessionWorkspace()) {
+        const managed = [...jobs.values()].filter((j) => j.status === 'running' && j.pid);
+        const filtered = f
+          ? managed.filter((j) => `${j.id} ${j.pid} ${j.command}`.toLowerCase().includes(f))
+          : managed;
+        if (!filtered.length) return 'No matching managed jobs.';
+        return filtered
+          .slice(0, lim)
+          .map((j) => `PID ${String(j.pid).padStart(6)} | ${j.status.padEnd(7)} | ${j.id} — ${j.command}`)
+          .join('\n');
+      }
       const rustProcs = await rustBridge.tryCall('list_processes', { filter: filter ? String(filter) : '', limit: lim }, 8000);
       if (rustProcs && Array.isArray(rustProcs.processes)) {
         if (!rustProcs.processes.length) return 'No matching processes.';
@@ -1697,14 +1921,13 @@ const TOOLS = [
         ? spawnSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
         : spawnSync('ps', ['-axo', 'pid=,rss=,comm='], { encoding: 'utf8', timeout: 5000 });
       const lines = String(cmd.stdout || '').trim().split(/\r?\n/).filter(Boolean);
-      const f = filter ? String(filter).toLowerCase() : '';
       const filtered = f ? lines.filter((l) => l.toLowerCase().includes(f)) : lines;
       return filtered.slice(0, lim).join('\n') || 'No matching processes.';
     }
   },
   {
     name: 'kill_process',
-    description: 'Terminate an OS process by PID (requires Shell to be enabled; refuses to kill PID 1 or FxckMcp itself).',
+    description: 'Terminate a process by PID (requires Shell to be enabled). In jailed mode, only active FxckMcp-managed jobs may be terminated; host-wide termination requires --dangerously-skip-jail. Always refuses to kill PID 1, FxckMcp itself, its parent, the Rust worker, or the tunnel.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1719,6 +1942,26 @@ const TOOLS = [
       const p = Math.floor(Number(pid));
       if (!Number.isInteger(p) || p <= 1) throw new Error('Invalid PID (must be integer > 1)');
       if (p === process.pid) throw new Error('Refusing to kill the active FxckMcp server process');
+      if (process.ppid && p === process.ppid) throw new Error('Refusing to kill the parent process of FxckMcp');
+      const rustPid = rustBridge.getWorkerPid();
+      if (rustPid && p === rustPid) throw new Error('Refusing to kill the active FxckMcp Rust worker process');
+      if (tunnelProc && tunnelProc.pid && p === tunnelProc.pid) throw new Error('Refusing to kill the active FxckMcp tunnel process');
+
+      const matchedJob = [...jobs.values()].find((j) => j.pid === p && j.status === 'running');
+      if (!SKIP_JAIL || getSessionWorkspace()) {
+        if (!matchedJob) {
+          throw new Error(`In jailed mode, kill_process can only terminate active FxckMcp-managed jobs (PID ${p} is not a managed job; pass --dangerously-skip-jail for host-wide process termination)`);
+        }
+        killJob(matchedJob);
+        matchedJob.status = 'stopped';
+        return `Terminated managed job ${matchedJob.id} (PID ${p})`;
+      }
+
+      if (matchedJob) {
+        killJob(matchedJob);
+        matchedJob.status = 'stopped';
+        return `Terminated managed job ${matchedJob.id} (PID ${p})`;
+      }
       if (process.platform === 'win32') {
         let r = spawnSync('taskkill', ['/PID', String(p), '/T', ...(force ? ['/F'] : [])], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
         if (r.status !== 0 && !force && /forcefully|\/F/i.test(`${r.stderr || ''}${r.stdout || ''}`)) {
@@ -1733,7 +1976,7 @@ const TOOLS = [
   },
   {
     name: 'get_recent_tool_calls',
-    description: 'Inspect local JSONL tool-call history for cross-chat context recovery (filter by tool name or errors only).',
+    description: 'Inspect local JSONL tool-call history for the active project (filter by tool name or errors only).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1743,7 +1986,7 @@ const TOOLS = [
       }
     },
     run: ({ limit, tool, only_errors }) => {
-      const rows = toolHistory.query({ limit, tool, only_errors: Boolean(only_errors) });
+      const rows = toolHistory.query({ project: getCanonicalProjectRoot(), limit, tool, only_errors: Boolean(only_errors) });
       return JSON.stringify({ count: rows.length, calls: rows }, null, 2);
     }
   },
@@ -1828,9 +2071,44 @@ const TOOLS = [
   },
   {
     name: 'get_current_project',
-    description: 'Return the current project folder.',
+    description: 'Return the current project folder for this session.',
     inputSchema: { type: 'object', properties: {} },
-    run: () => projectRoot
+    run: () => getActiveProjectRoot()
+  },
+  {
+    name: 'select_workspace',
+    description: 'List owner-registered named workspaces or bind the current MCP session to one of them without affecting other sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: 'Registered workspace name to select (omit to list registered workspaces)' }
+      }
+    },
+    run: ({ workspace }) => {
+      const store = sessionContext.getStore();
+      const currentName = (store && store.workspaceName) || 'default';
+      if (!workspace) {
+        return JSON.stringify({
+          active: currentName,
+          root: getActiveProjectRoot(),
+          workspaces: workspaceRegistry.list()
+        }, null, 2);
+      }
+      const ws = workspaceRegistry.get(workspace);
+      if (!ws) {
+        throw new Error(`Unknown workspace "${workspace}". Only owner-registered workspaces in ~/.fxckmcp/workspaces.json can be selected.`);
+      }
+      if (store) {
+        store.workspaceName = ws.name;
+        if (store.sessionObj) store.sessionObj.workspaceName = ws.name;
+      }
+      return JSON.stringify({
+        workspace: ws.name,
+        root: ws.root,
+        readOnly: isEffectiveReadOnly(),
+        shellEnabled: !isEffectiveShellDisabled()
+      }, null, 2);
+    }
   },
   {
     name: 'set_project',
@@ -1844,6 +2122,7 @@ function setProject(p) {
   const abs = path.resolve(String(p));
   if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`Not a folder: ${p}`);
   projectRoot = abs;
+  searchSessions.clear();
   const i = recentProjects.indexOf(abs);
   if (i >= 0) recentProjects.splice(i, 1);
   recentProjects.unshift(abs);
@@ -1854,9 +2133,9 @@ function setProject(p) {
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_files', 'read_document', 'list_directory', 'directory_tree', 'find_files',
   'search_files', 'start_search', 'get_more_search_results', 'stop_search', 'get_file_info',
-  'job_status', 'list_jobs', 'list_processes', 'get_recent_tool_calls',
+  'job_status', 'list_jobs', 'get_recent_tool_calls',
   'git_status', 'git_diff', 'git_log', 'git_blame', 'git_show', 'git_branches',
-  'fetch_url', 'get_current_project'
+  'fetch_url', 'get_current_project', 'select_workspace'
 ]);
 const AUTO_APPROVE_TOOLS = new Set([
   'write_file', 'write_files', 'write_document', 'edit_file', 'multi_edit_file',
@@ -1887,16 +2166,23 @@ function toolList() {
 async function callTool(name, toolArgs) {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
+  if (policy.isToolDenied(name)) throw new Error(`Tool "${name}" is denied by policy.json`);
   if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the FxckMcp dashboard');
-  if (READ_ONLY && tool.write) throw new Error('Server is in read-only mode');
-  if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). Enable Shell in the FxckMcp dashboard or pass --enable-shell.');
+  if (isEffectiveReadOnly() && tool.write) throw new Error('Server is in read-only mode');
+  if (isEffectiveShellDisabled() && tool.shell) {
+    const safeAllowed = name === 'execute_command' && policy.isSafeCommandAllowed(toolArgs && toolArgs.command);
+    if (!safeAllowed) {
+      throw new Error('Shell is off (the default). Enable Shell in the FxckMcp dashboard or pass --enable-shell.');
+    }
+  }
+  const activeProject = getCanonicalProjectRoot();
   const t0 = Date.now();
   try {
     const result = await tool.run(toolArgs || {});
     const ms = Date.now() - t0;
     recordCall(name, true, ms);
     if (name !== 'get_recent_tool_calls') {
-      toolHistory.append({ tool: name, ok: true, ms, project: projectRoot, args: toolArgs || {} });
+      toolHistory.append({ tool: name, ok: true, ms, project: activeProject, args: toolArgs || {} });
     }
     if (result && typeof result === 'object' && Array.isArray(result.__mcpContent)) {
       let remaining = MAX_TOOL_OUTPUT;
@@ -1920,14 +2206,14 @@ async function callTool(name, toolArgs) {
   } catch (err) {
     const ms = Date.now() - t0;
     recordCall(name, false, ms);
-    toolHistory.append({ tool: name, ok: false, ms, project: projectRoot, args: toolArgs || {}, error: err && err.message || String(err) });
+    toolHistory.append({ tool: name, ok: false, ms, project: activeProject, args: toolArgs || {}, error: err && err.message || String(err) });
     logEvent('TOOL_ERR', `${name} err ${ms}ms: ${String(err && err.message || err).slice(0, 160)}`);
     throw err;
   }
 }
 
 // ---------------------------------------------------------------------------
-// MCP JSON-RPC (Tools + MCP Apps UI Resources)
+// MCP JSON-RPC (Tools + MCP Apps UI Resources + Shared Batch Dispatch)
 // ---------------------------------------------------------------------------
 async function handleRpc(msg) {
   const { id, method, params } = msg || {};
@@ -1950,17 +2236,18 @@ async function handleRpc(msg) {
       return reply({ resources: APP_RESOURCES });
     case 'resources/read': {
       const uri = params?.uri || '';
+      const activeRoot = getActiveProjectRoot();
       const html = renderAppHtml(uri, {
         version: VERSION,
-        project: projectRoot,
+        project: activeRoot,
         toolsCount: toolList().length,
-        disableShell: DISABLE_SHELL,
-        skipJail: SKIP_JAIL,
+        disableShell: isEffectiveShellDisabled(),
+        skipJail: SKIP_JAIL && !getSessionWorkspace(),
         totalCalls,
         totalErrors,
         rust: rustBridge.status(),
         jobs: [...jobs.values()].map((j) => ({ id: j.id, status: j.status, command: j.command })),
-        history: toolHistory.query({ limit: 15 })
+        history: toolHistory.query({ project: getCanonicalProjectRoot(), limit: 15 })
       });
       if (!html) return fail(-32002, `Resource not found: ${uri}`);
       return reply({ contents: [{ uri, mimeType: MCP_APP_MIME, text: html }] });
@@ -1981,11 +2268,43 @@ async function handleRpc(msg) {
   }
 }
 
+const MAX_JSONRPC_BATCH = 32;
+async function dispatchJsonRpcPayload(parsed, { onInit } = {}) {
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      return { status: 400, response: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty JSON-RPC batch' } } };
+    }
+    if (parsed.length > MAX_JSONRPC_BATCH) {
+      return { status: 400, response: { jsonrpc: '2.0', id: null, error: { code: -32600, message: `JSON-RPC batch too large (max ${MAX_JSONRPC_BATCH} requests)` } } };
+    }
+    const outs = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        outs.push({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+        continue;
+      }
+      if (item.method === 'initialize' && onInit) onInit(item);
+      const out = await handleRpc(item);
+      if (out) outs.push(out);
+    }
+    if (!outs.length) return { status: 202, response: null };
+    return { status: 200, response: outs };
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { status: 400, response: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } } };
+  }
+  if (parsed.method === 'initialize' && onInit) onInit(parsed);
+  const out = await handleRpc(parsed);
+  if (!out) return { status: 202, response: null };
+  return { status: 200, response: out };
+}
+
 // ---------------------------------------------------------------------------
 // SSE & Streamable HTTP sessions
 // ---------------------------------------------------------------------------
 const sseSessions = new Map();
 const sseSessionTokens = new Map();
+const sseSessionMeta = new Map();
 const sseCleanups = new Map();
 const MAX_SSE_SESSIONS = 64;
 function pruneSseSessions() {
@@ -1997,12 +2316,28 @@ function pruneSseSessions() {
       const oldRes = sseSessions.get(oldestId);
       sseSessions.delete(oldestId);
       sseSessionTokens.delete(oldestId);
+      sseSessionMeta.delete(oldestId);
       try { if (oldRes && !oldRes.writableEnded) oldRes.end(); } catch {}
     }
   }
 }
 const MAX_MCP_SESSIONS = 256;
 const mcpSessions = new Map();
+
+function resolveRequestWorkspace(req, url, sessionObj) {
+  const requested = (url && url.searchParams.get('workspace')) || (req && req.headers['x-fxckmcp-workspace']) || '';
+  if (requested) {
+    const ws = workspaceRegistry.get(requested);
+    if (!ws) {
+      const err = new Error(`Unknown workspace: ${requested}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (sessionObj) sessionObj.workspaceName = ws.name;
+    return ws.name;
+  }
+  return (sessionObj && sessionObj.workspaceName) || 'default';
+}
 
 // ---------------------------------------------------------------------------
 // Native folder picker
@@ -2066,6 +2401,24 @@ function sendJson(res, code, obj) {
   if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function sendJsonWithEtag(req, res, obj, etagSourceObj) {
+  if (res.writableEnded || res.destroyed) return;
+  const etagBasis = JSON.stringify(etagSourceObj !== undefined ? etagSourceObj : obj);
+  const etag = `W/"${sha256hex(etagBasis).slice(0, 16)}"`;
+  if (req && req.headers && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });
+    return res.end();
+  }
+  const body = JSON.stringify(obj);
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ETag: etag,
+    'Cache-Control': 'no-cache'
+  });
   res.end(body);
 }
 
@@ -2185,6 +2538,7 @@ function hostAllowed(req) {
 }
 
 function dashboardData() {
+  const tools = toolList();
   return {
     status: 'online',
     version: VERSION,
@@ -2194,12 +2548,14 @@ function dashboardData() {
     pid: process.pid,
     project: projectRoot,
     recentProjects,
+    workspaces: workspaceRegistry.list(),
+    policy: policy.summary(),
     readOnly: READ_ONLY,
     disableShell: DISABLE_SHELL,
     skipJail: SKIP_JAIL,
     autoApprove: AUTO_APPROVE,
-    toolsCount: toolList().length,
-    toolNames: toolList().map((t) => t.name),
+    toolsCount: tools.length,
+    toolNames: tools.map((t) => t.name),
     rust: rustBridge.status(),
     pendingApprovals: approvalMgr.listPending(),
     sseSessions: sseSessions.size,
@@ -2382,7 +2738,7 @@ const server = http.createServer(async (req, res) => {
   if (corsPath) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-fxckmcp-token, mcp-protocol-version, mcp-method, mcp-name, *');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-fxckmcp-token, x-fxckmcp-workspace, mcp-protocol-version, mcp-method, mcp-name, *');
     res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, *');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
@@ -2630,7 +2986,8 @@ const server = http.createServer(async (req, res) => {
       );
     }
     if (req.method === 'GET' && url.pathname === '/api/dashboard') {
-      return sendJson(res, 200, dashboardData());
+      const data = dashboardData();
+      return sendJsonWithEtag(req, res, data, { ...data, uptimeSec: 0 });
     }
     if (req.method === 'GET' && url.pathname === '/api/status') {
       const d = dashboardData();
@@ -2639,7 +2996,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/tools') {
       const items = toolList().map((t) => {
         const meta = TOOLS.find((x) => x.name === t.name);
-        const blocked = (meta && meta.write && READ_ONLY) || (meta && meta.shell && DISABLE_SHELL);
+        const blocked = (meta && meta.write && READ_ONLY) || (meta && meta.shell && DISABLE_SHELL) || policy.isToolDenied(t.name);
         return {
           name: t.name,
           description: t.description,
@@ -2648,7 +3005,31 @@ const server = http.createServer(async (req, res) => {
           annotations: t.annotations
         };
       });
-      return sendJson(res, 200, { count: items.length, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL, tools: items });
+      return sendJsonWithEtag(req, res, { count: items.length, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL, tools: items });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/workspaces') {
+      return sendJson(res, 200, { workspaces: workspaceRegistry.list(), defaultProject: projectRoot });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces') {
+      const { name, path: wsPath, readOnly, shellEnabled } = await readJsonBody(req);
+      try {
+        const entry = workspaceRegistry.add(name, wsPath, {
+          readOnly: typeof readOnly === 'boolean' ? readOnly : null,
+          shellEnabled: typeof shellEnabled === 'boolean' ? shellEnabled : null
+        });
+        return sendJson(res, 200, { success: true, workspace: entry, workspaces: workspaceRegistry.list() });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/remove') {
+      const { name } = await readJsonBody(req);
+      try {
+        const removed = workspaceRegistry.remove(name);
+        return sendJson(res, 200, { success: removed, workspaces: workspaceRegistry.list() });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
     }
     if (req.method === 'GET' && url.pathname === '/api/diagnostics') {
       const checkBin = (bin, binArgs) => {
@@ -2754,8 +3135,13 @@ const server = http.createServer(async (req, res) => {
     // Direct convenience tool call
     if (req.method === 'POST' && url.pathname === '/call') {
       const { name, arguments: toolArgs } = await readJsonBody(req);
-      try { return sendJson(res, 200, { success: true, result: await callTool(name, toolArgs) }); }
-      catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
+      const wsName = resolveRequestWorkspace(req, url, null);
+      try {
+        const result = await sessionContext.run({ workspaceName: wsName, sessionObj: null }, () => callTool(name, toolArgs));
+        return sendJson(res, 200, { success: true, result });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
     }
 
     // Streamable HTTP MCP endpoint
@@ -2771,13 +3157,11 @@ const server = http.createServer(async (req, res) => {
         logEvent('WARN', `MCP_POST parse_error in=${inBytes}B ${Date.now() - reqStart}ms`);
         return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
       }
-      const messages = Array.isArray(parsed) ? parsed : [parsed];
-      if (messages.length > 32) {
-        return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'JSON-RPC batch too large (max 32 requests)' } });
-      }
-      const methodsLabel = messages.map((m) => m && m.method ? (m.params && m.params.name ? `${m.method}:${m.params.name}` : m.method) : 'unknown').join(',');
-      const isInit = messages.some((m) => m && m.method === 'initialize');
+      const listForLog = Array.isArray(parsed) ? parsed : [parsed];
+      const methodsLabel = listForLog.slice(0, 32).map((m) => m && m.method ? (m.params && m.params.name ? `${m.method}:${m.params.name}` : m.method) : 'unknown').join(',');
+      const isInit = listForLog.some((m) => m && typeof m === 'object' && m.method === 'initialize');
       let sessionId = req.headers['mcp-session-id'];
+      let sessionObj = null;
       if (isInit) {
         sessionId = crypto.randomBytes(16).toString('hex');
         while (mcpSessions.size >= MAX_MCP_SESSIONS) {
@@ -2785,22 +3169,28 @@ const server = http.createServer(async (req, res) => {
           if (!oldest) break;
           mcpSessions.delete(oldest);
         }
-        mcpSessions.set(sessionId, { createdAt: Date.now() });
-      } else if (sessionId && !mcpSessions.has(sessionId)) {
-        return sendJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } });
+        sessionObj = { createdAt: Date.now(), workspaceName: 'default' };
+        mcpSessions.set(sessionId, sessionObj);
+      } else if (sessionId) {
+        sessionObj = mcpSessions.get(sessionId);
+        if (!sessionObj) {
+          return sendJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } });
+        }
       }
-      const outs = [];
-      for (const m of messages) {
-        const out = await handleRpc(m);
-        if (out) outs.push(out);
+      const wsName = resolveRequestWorkspace(req, url, sessionObj);
+      const dispatched = await sessionContext.run(
+        { workspaceName: wsName, sessionObj },
+        () => dispatchJsonRpcPayload(parsed)
+      );
+      if (dispatched.status === 400) {
+        return sendJson(res, 400, dispatched.response);
       }
-      if (!outs.length) {
+      if (dispatched.status === 202 || !dispatched.response) {
         logEvent('MCP', `POST ${methodsLabel} in=${inBytes}B -> 202 ${Date.now() - reqStart}ms`);
         res.writeHead(202);
         return res.end();
       }
-      const payload = Array.isArray(parsed) ? outs : outs[0];
-      const body = JSON.stringify(payload);
+      const body = JSON.stringify(dispatched.response);
       const rawBuf = Buffer.from(body, 'utf8');
       const acceptEnc = String(req.headers['accept-encoding'] || '');
       let wireBuf = rawBuf;
@@ -2886,6 +3276,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/sse') {
+      const wsName = resolveRequestWorkspace(req, url, null);
       req.setTimeout(0);
       res.setTimeout(0);
       if (req.socket) { req.socket.setTimeout(0); req.socket.setKeepAlive(true, 10000); req.socket.setNoDelay(true); }
@@ -2893,6 +3284,7 @@ const server = http.createServer(async (req, res) => {
       const sessionId = crypto.randomBytes(8).toString('hex');
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       sseSessions.set(sessionId, res);
+      sseSessionMeta.set(sessionId, { workspaceName: wsName });
       const sseToken = crypto.randomBytes(16).toString('hex');
       sseSessionTokens.set(sessionId, sseToken);
       const q = TOKEN ? `?token=${sseToken}&sessionId=${sessionId}` : `?sessionId=${sessionId}`;
@@ -2904,6 +3296,7 @@ const server = http.createServer(async (req, res) => {
         clearInterval(ping);
         sseSessions.delete(sessionId);
         sseSessionTokens.delete(sessionId);
+        sseSessionMeta.delete(sessionId);
         sseCleanups.delete(sessionId);
         try { if (!res.writableEnded) res.end(); } catch {}
         logEvent('SSE', `CLOSE /sse id=${sessionId} reason=${reason} active=${sseSessions.size}`);
@@ -2926,10 +3319,22 @@ const server = http.createServer(async (req, res) => {
       const sessionId = url.searchParams.get('sessionId');
       const sse = sessionId ? sseSessions.get(sessionId) : null;
       if (!sse) return sendJson(res, 404, { error: 'Unknown or closed SSE sessionId' });
-      const msg = await readJsonBody(req);
-      const out = await handleRpc(msg);
-      if (out) {
-        try { sse.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`); }
+      const sessionObj = sseSessionMeta.get(sessionId) || { workspaceName: 'default' };
+      const wsName = resolveRequestWorkspace(req, url, sessionObj);
+      const raw = await readBody(req);
+      let parsed;
+      try { parsed = JSON.parse(raw || '{}'); } catch {
+        return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      }
+      const dispatched = await sessionContext.run(
+        { workspaceName: wsName, sessionObj },
+        () => dispatchJsonRpcPayload(parsed)
+      );
+      if (dispatched.status === 400) {
+        return sendJson(res, 400, dispatched.response);
+      }
+      if (dispatched.response) {
+        try { sse.write(`event: message\ndata: ${JSON.stringify(dispatched.response)}\n\n`); }
         catch { const fn = sseCleanups.get(sessionId); if (fn) fn('messages-write-err'); }
       }
       res.writeHead(202);
@@ -2985,7 +3390,7 @@ function ensureFunnelPeriodic() {
 
 const shutdown = () => {
   for (const fn of sseCleanups.values()) { try { fn('shutdown'); } catch {} }
-  for (const job of jobs.values()) { if (job.status === 'running') killJob(job); }
+  cleanupManagedJobs();
   rustBridge.shutdown();
   stopTunnel();
   server.close(() => process.exit(0));
@@ -2998,16 +3403,24 @@ const STDIO_MODE = args.includes('--stdio') || process.env.FXCKMCP_STDIO === '1'
 
 if (STDIO_MODE) {
   logEvent('INFO', `Server starting in stdio mode project=${projectRoot} rust=${rustBridge.status().available}`);
+  const stdioSession = { workspaceName: 'default' };
   let buf = '';
   let queue = Promise.resolve();
   const enqueueLine = (line) => {
     queue = queue.then(async () => {
+      let parsed;
       try {
-        const msg = JSON.parse(line);
-        const out = await handleRpc(msg);
-        if (out) process.stdout.write(JSON.stringify(out) + '\n');
+        parsed = JSON.parse(line);
       } catch {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
+        return;
+      }
+      const dispatched = await sessionContext.run(
+        { workspaceName: stdioSession.workspaceName, sessionObj: stdioSession },
+        () => dispatchJsonRpcPayload(parsed)
+      );
+      if (dispatched.response) {
+        process.stdout.write(JSON.stringify(dispatched.response) + '\n');
       }
     });
   };
@@ -3025,6 +3438,7 @@ if (STDIO_MODE) {
     const tail = buf.trim();
     if (tail) enqueueLine(tail);
     queue.finally(() => {
+      cleanupManagedJobs();
       rustBridge.shutdown();
       process.stdout.write('', () => process.exit(0));
     });

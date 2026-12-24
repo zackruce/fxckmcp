@@ -408,6 +408,48 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font-family: var(--mono); font-size: 12px;
   }
+  .approval-row {
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 8px 6px; border-bottom: 1px solid var(--border);
+  }
+  .approval-row:last-child { border-bottom: none; }
+  .approval-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .approval-id { font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: var(--text); }
+  .approval-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .approval-cmd {
+    font-family: var(--mono); font-size: 12px; color: var(--text);
+    background: var(--surface); border: 1px solid var(--border-hi); border-radius: 7px;
+    padding: 6px 9px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+    margin: 0;
+  }
+  .approval-reason { font-size: 11.5px; color: var(--muted); }
+  [hidden] { display: none !important; }
+  .approval-token-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: rgba(16,185,129,0.08); border: 1px solid rgba(16,185,129,0.34);
+    border-radius: 7px; padding: 6px 8px;
+  }
+  .approval-token-code {
+    flex: 1; min-width: 140px; font-family: var(--mono); font-size: 11.5px;
+    color: #6ee7b7; user-select: all; word-break: break-all;
+  }
+  .ws-form { display: grid; grid-template-columns: 1fr 1.6fr auto; gap: 6px; padding: 10px 12px 6px; }
+  .ws-form input[type="text"] {
+    min-width: 0; background: var(--bg); border: 1px solid var(--border-hi); border-radius: 7px;
+    padding: 6px 9px; color: var(--text); font-family: var(--mono); font-size: 12px;
+  }
+  .ws-opts { display: flex; gap: 14px; padding: 0 12px 8px; font-size: 11.5px; color: var(--text-2); flex-wrap: wrap; }
+  .ws-opts label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .ws-list { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .ws-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 7px; background: var(--surface); border: 1px solid var(--border);
+  }
+  .ws-info { min-width: 0; flex: 1; }
+  .ws-name { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--accent-2); }
+  .ws-path { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-note { font-size: 12px; color: var(--muted); }
   .cmd-box {
     display: flex; align-items: center; gap: 8px; background: var(--bg);
@@ -435,7 +477,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
     padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0;
   }
-  .tool-item.blocked { opacity: 0.55; }
+  .tool-item.blocked {
+    border-style: dashed;
+    border-color: rgba(148, 163, 184, 0.36);
+    background: rgba(17, 23, 38, 0.72);
+  }
+  .tool-item.blocked .tool-name { color: var(--text-2); }
+  .tool-item.blocked .tool-desc { color: #9aa7c7; }
   .tool-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .tool-name { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); }
   .tool-desc { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
@@ -443,7 +491,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .tag.read { color: var(--green); border-color: rgba(16,185,129,0.35); }
   .tag.write { color: var(--amber); border-color: rgba(245,158,11,0.35); }
   .tag.shell { color: var(--red); border-color: rgba(239,68,68,0.35); }
-  .tag.off { color: var(--muted); }
+  .tag.off { color: #cbd5e1; background: rgba(148,163,184,0.14); border-color: rgba(148,163,184,0.38); }
 
   /* Diagnostics Grid */
   .diag-grid {
@@ -546,10 +594,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   <!-- Clean Workspace View Switcher -->
   <div class="view-bar">
     <nav class="view-tabs" role="tablist" aria-label="Dashboard views">
-      <button type="button" class="view-tab active" role="tab" id="viewBtn-setup" aria-selected="true" aria-controls="view-setup" data-view="setup">Setup &amp; Safety</button>
-      <button type="button" class="view-tab" role="tab" id="viewBtn-activity" aria-selected="false" aria-controls="view-activity" data-view="activity">Activity <span class="tab-count" id="navCallsCount">0</span></button>
-      <button type="button" class="view-tab" role="tab" id="viewBtn-tools" aria-selected="false" aria-controls="view-tools" data-view="tools">Tools <span class="tab-count" id="toolsPill">36</span></button>
-      <button type="button" class="view-tab" role="tab" id="viewBtn-diagnostics" aria-selected="false" aria-controls="view-diagnostics" data-view="diagnostics">Diagnostics</button>
+      <button type="button" class="view-tab active" role="tab" id="viewBtn-setup" aria-selected="true" tabindex="0" aria-controls="view-setup" data-view="setup">Setup &amp; Safety</button>
+      <button type="button" class="view-tab" role="tab" id="viewBtn-activity" aria-selected="false" tabindex="-1" aria-controls="view-activity" data-view="activity">Activity <span class="tab-count" id="navCallsCount">0</span></button>
+      <button type="button" class="view-tab" role="tab" id="viewBtn-tools" aria-selected="false" tabindex="-1" aria-controls="view-tools" data-view="tools">Tools <span class="tab-count" id="toolsPill">36</span></button>
+      <button type="button" class="view-tab" role="tab" id="viewBtn-diagnostics" aria-selected="false" tabindex="-1" aria-controls="view-diagnostics" data-view="diagnostics">Diagnostics</button>
     </nav>
     <span class="view-meta" id="runtimeMeta">127.0.0.1:9494 &bull; Uptime 0s</span>
   </div>
@@ -612,16 +660,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <div class="field-head">
             <span>How Web AIs Reach Your PC</span>
           </div>
-          <div class="tunnel-row">
-            <button type="button" class="tunnel-btn" id="tun-funnel" data-tunnel="funnel">
+          <div class="tunnel-row" role="group" aria-label="Tunnel connection mode">
+            <button type="button" class="tunnel-btn" id="tun-funnel" data-tunnel="funnel" aria-pressed="false">
               <span class="t-title">Tailscale Funnel</span>
               <span class="t-sub">Best &bull; 1 permanent HTTPS URL</span>
             </button>
-            <button type="button" class="tunnel-btn" id="tun-cloudflare" data-tunnel="cloudflare">
+            <button type="button" class="tunnel-btn" id="tun-cloudflare" data-tunnel="cloudflare" aria-pressed="false">
               <span class="t-title">Cloudflare Quick</span>
               <span class="t-sub">Fast trial &bull; New URL each start</span>
             </button>
-            <button type="button" class="tunnel-btn" id="tun-none" data-tunnel="none">
+            <button type="button" class="tunnel-btn" id="tun-none" data-tunnel="none" aria-pressed="false">
               <span class="t-title">Localhost Only</span>
               <span class="t-sub">Offline &bull; Local CLI apps only</span>
             </button>
@@ -632,11 +680,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <!-- Step-by-step AI Client Guide -->
         <div class="section-block">
           <div class="tabs" role="tablist" aria-label="AI client setup instructions">
-            <button type="button" class="tab active" role="tab" id="tabBtn-claude" aria-selected="true" aria-controls="tab-claude" data-tab="claude"><span class="tab-dot claude"></span>Claude Web</button>
-            <button type="button" class="tab" role="tab" id="tabBtn-chatgpt" aria-selected="false" aria-controls="tab-chatgpt" data-tab="chatgpt"><span class="tab-dot chatgpt"></span>ChatGPT</button>
-            <button type="button" class="tab" role="tab" id="tabBtn-gemini" aria-selected="false" aria-controls="tab-gemini" data-tab="gemini"><span class="tab-dot gemini"></span>Gemini / CLI</button>
-            <button type="button" class="tab" role="tab" id="tabBtn-stdio" aria-selected="false" aria-controls="tab-stdio" data-tab="stdio"><span class="tab-dot funnel"></span>Local Stdio</button>
-            <button type="button" class="tab" role="tab" id="tabBtn-funnel" aria-selected="false" aria-controls="tab-funnel" data-tab="funnel"><span class="tab-dot funnel"></span>Tailscale Help</button>
+            <button type="button" class="tab active" role="tab" id="tabBtn-claude" aria-selected="true" tabindex="0" aria-controls="tab-claude" data-tab="claude"><span class="tab-dot claude"></span>Claude Web</button>
+            <button type="button" class="tab" role="tab" id="tabBtn-chatgpt" aria-selected="false" tabindex="-1" aria-controls="tab-chatgpt" data-tab="chatgpt"><span class="tab-dot chatgpt"></span>ChatGPT</button>
+            <button type="button" class="tab" role="tab" id="tabBtn-gemini" aria-selected="false" tabindex="-1" aria-controls="tab-gemini" data-tab="gemini"><span class="tab-dot gemini"></span>Gemini / CLI</button>
+            <button type="button" class="tab" role="tab" id="tabBtn-stdio" aria-selected="false" tabindex="-1" aria-controls="tab-stdio" data-tab="stdio"><span class="tab-dot funnel"></span>Local Stdio</button>
+            <button type="button" class="tab" role="tab" id="tabBtn-funnel" aria-selected="false" tabindex="-1" aria-controls="tab-funnel" data-tab="funnel"><span class="tab-dot funnel"></span>Tailscale Help</button>
           </div>
 
           <!-- Claude Web & Desktop -->
@@ -739,27 +787,41 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         </div>
         <div class="recents" id="recentProjects"></div>
 
+        <details class="adv-details" id="workspacesDetails">
+          <summary>Named workspaces (per-session mounts)</summary>
+          <div class="ws-form">
+            <input id="wsNameInput" type="text" placeholder="name (e.g. docs)" aria-label="Workspace name">
+            <input id="wsPathInput" type="text" placeholder="/path/to/folder" aria-label="Workspace folder path">
+            <button type="button" class="sm primary" id="btnAddWorkspace">Add</button>
+          </div>
+          <div class="ws-opts">
+            <label><input type="checkbox" id="wsReadOnlyChk"> Read-only</label>
+            <label><input type="checkbox" id="wsShellChk"> Allow shell</label>
+          </div>
+          <div class="ws-list" id="workspacesList"></div>
+        </details>
+
         <!-- 3 Simple Safety Presets -->
         <div class="section-block">
           <div class="field-head">
             <span>Safety Mode (Pick One)</span>
           </div>
-          <div class="preset-stack">
-            <button type="button" class="preset" id="pre-readonly" data-preset="readonly">
+          <div class="preset-stack" role="group" aria-label="Safety mode presets">
+            <button type="button" class="preset" id="pre-readonly" data-preset="readonly" aria-pressed="false">
               <span class="preset-info">
                 <span class="p-title">Safe Read-Only</span>
                 <span class="p-desc">Browse &amp; search only. Zero file edits, zero terminal commands.</span>
               </span>
               <span class="preset-tag">Safest</span>
             </button>
-            <button type="button" class="preset" id="pre-coding" data-preset="coding">
+            <button type="button" class="preset" id="pre-coding" data-preset="coding" aria-pressed="false">
               <span class="preset-info">
                 <span class="p-title">Jailed Coding</span>
                 <span class="p-desc">Edit files &amp; run commands strictly inside the active project folder.</span>
               </span>
               <span class="preset-tag">Coding</span>
             </button>
-            <button type="button" class="preset" id="pre-fullpc" data-preset="fullpc">
+            <button type="button" class="preset" id="pre-fullpc" data-preset="fullpc" aria-pressed="false">
               <span class="preset-info">
                 <span class="p-title">Full PC Mode</span>
                 <span class="p-desc">Unrestricted paths + terminal commands across your entire PC.</span>
@@ -885,12 +947,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="tools-controls">
         <input id="toolFilter" type="text" placeholder="Search tools (e.g. git, search, edit, pdf)..." aria-label="Filter MCP tools">
         <div class="filter-pills" role="group" aria-label="Filter tools by category">
-          <button type="button" class="filter-pill active" data-kind="all">All</button>
-          <button type="button" class="filter-pill" data-kind="active">Active</button>
-          <button type="button" class="filter-pill" data-kind="read">Read</button>
-          <button type="button" class="filter-pill" data-kind="write">Write</button>
-          <button type="button" class="filter-pill" data-kind="shell">Shell</button>
-          <button type="button" class="filter-pill" data-kind="blocked">Blocked</button>
+          <button type="button" class="filter-pill active" data-kind="all" aria-pressed="true">All</button>
+          <button type="button" class="filter-pill" data-kind="active" aria-pressed="false">Active</button>
+          <button type="button" class="filter-pill" data-kind="read" aria-pressed="false">Read</button>
+          <button type="button" class="filter-pill" data-kind="write" aria-pressed="false">Write</button>
+          <button type="button" class="filter-pill" data-kind="shell" aria-pressed="false">Shell</button>
+          <button type="button" class="filter-pill" data-kind="blocked" aria-pressed="false">Blocked</button>
         </div>
       </div>
       <div class="tools-grid" id="toolsGrid">
@@ -924,11 +986,93 @@ let rawLocalMcpUrl = '';
 let mcpUrlRevealed = false;
 let cachedTools = [];
 let activeKindFilter = 'all';
+let activeView = 'setup';
+let tickInFlight = false;
+let toolsInFlight = false;
+const etagsByUrl = Object.create(null);
+const approvedTokensById = Object.create(null);
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
     return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
   });
+}
+
+function setTextIfChanged(el, text) {
+  if (!el) return;
+  const str = String(text == null ? '' : text);
+  if (el.textContent !== str) el.textContent = str;
+}
+
+function setTogglePressed(btn, active) {
+  if (!btn) return;
+  btn.classList.toggle('active', !!active);
+  btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+}
+
+function reconcileChildren(container, items, getKey, createNode, updateNode, emptyText) {
+  if (!container) return;
+  if (!items || !items.length) {
+    const existingEmpty = container.querySelector(':scope > [data-empty-placeholder="1"]');
+    if (existingEmpty && container.children.length === 1) {
+      setTextIfChanged(existingEmpty, emptyText || '');
+      return;
+    }
+    container.innerHTML = '';
+    if (emptyText) {
+      if (container.tagName === 'TBODY') {
+        const tr = document.createElement('tr');
+        tr.setAttribute('data-empty-placeholder', '1');
+        const td = document.createElement('td');
+        td.colSpan = 4;
+        td.className = 'empty';
+        td.textContent = emptyText;
+        tr.appendChild(td);
+        container.appendChild(tr);
+      } else {
+        const div = document.createElement('div');
+        div.className = 'empty';
+        div.setAttribute('data-empty-placeholder', '1');
+        div.textContent = emptyText;
+        container.appendChild(div);
+      }
+    }
+    return;
+  }
+
+  const existingByKey = new Map();
+  Array.from(container.children).forEach(function(child) {
+    const key = child.getAttribute('data-key');
+    if (key) existingByKey.set(key, child);
+    else container.removeChild(child);
+  });
+
+  const keepKeys = new Set();
+  const desiredNodes = items.map(function(item) {
+    const key = String(getKey(item));
+    keepKeys.add(key);
+    let node = existingByKey.get(key);
+    if (!node) {
+      node = createNode(item);
+      node.setAttribute('data-key', key);
+    }
+    updateNode(node, item);
+    return node;
+  });
+
+  existingByKey.forEach(function(node, key) {
+    if (!keepKeys.has(key) && node.parentNode === container) {
+      container.removeChild(node);
+    }
+  });
+
+  for (let i = 0; i < desiredNodes.length; i++) {
+    const node = desiredNodes[i];
+    const currentAtIndex = container.children[i];
+    if (currentAtIndex !== node) {
+      container.insertBefore(node, currentAtIndex || null);
+    }
+  }
 }
 
 function fmtLocalTime(iso) {
@@ -969,32 +1113,32 @@ function renderUrls(fallbackText) {
   const geminiEl = document.getElementById('geminiSnippet');
 
   if (!rawMcpUrl) {
-    el.textContent = fallbackText || 'Waiting for tunnel URL...';
+    setTextIfChanged(el, fallbackText || 'Waiting for tunnel URL...');
     btn.disabled = true;
   } else {
     btn.disabled = false;
-    el.textContent = mcpUrlRevealed ? rawMcpUrl : maskSecretUrl(rawMcpUrl);
-    btn.textContent = mcpUrlRevealed ? 'Hide' : 'Reveal';
+    setTextIfChanged(el, mcpUrlRevealed ? rawMcpUrl : maskSecretUrl(rawMcpUrl));
+    setTextIfChanged(btn, mcpUrlRevealed ? 'Hide' : 'Reveal');
     btn.setAttribute('aria-pressed', mcpUrlRevealed ? 'true' : 'false');
   }
 
   // Always show Owner Server Token in full plaintext with copy option
   if (rawOwnerToken) {
-    tokenEl.textContent = rawOwnerToken;
+    setTextIfChanged(tokenEl, rawOwnerToken);
     copyTokBtn.disabled = false;
   } else {
-    tokenEl.textContent = 'Loading owner server token...';
+    setTextIfChanged(tokenEl, 'Loading owner server token...');
     copyTokBtn.disabled = true;
   }
 
-  oauthEl.textContent = rawOauthUrl || 'Available when Tailscale Funnel or Cloudflare tunnel is live';
-  sseEl.textContent = rawSseUrl ? (mcpUrlRevealed ? rawSseUrl : maskSecretUrl(rawSseUrl)) : 'Available when tunnel is live';
-  localEl.textContent = rawLocalMcpUrl ? (mcpUrlRevealed ? rawLocalMcpUrl : maskSecretUrl(rawLocalMcpUrl)) : '';
+  setTextIfChanged(oauthEl, rawOauthUrl || 'Available when Tailscale Funnel or Cloudflare tunnel is live');
+  setTextIfChanged(sseEl, rawSseUrl ? (mcpUrlRevealed ? rawSseUrl : maskSecretUrl(rawSseUrl)) : 'Available when tunnel is live');
+  setTextIfChanged(localEl, rawLocalMcpUrl ? (mcpUrlRevealed ? rawLocalMcpUrl : maskSecretUrl(rawLocalMcpUrl)) : '');
 
   const fallbackLocal = window.location.origin + '/mcp/<token>';
   const snippetUrl = rawMcpUrl || rawLocalMcpUrl || fallbackLocal;
   const displaySnippetUrl = mcpUrlRevealed ? snippetUrl : maskSecretUrl(snippetUrl);
-  geminiEl.textContent = JSON.stringify({ mcpServers: { fxckmcp: { httpUrl: displaySnippetUrl } } }, null, 2);
+  setTextIfChanged(geminiEl, JSON.stringify({ mcpServers: { fxckmcp: { httpUrl: displaySnippetUrl } } }, null, 2));
 }
 
 function toast(msg, isError) {
@@ -1044,7 +1188,8 @@ function copyText(text, btn, successMsg) {
   }
 }
 
-function selectView(name) {
+function selectView(name, focusTab) {
+  activeView = name;
   ['setup', 'activity', 'tools', 'diagnostics'].forEach(function(k) {
     const panel = document.getElementById('view-' + k);
     const btn = document.getElementById('viewBtn-' + k);
@@ -1053,10 +1198,13 @@ function selectView(name) {
     panel.hidden = !active;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('tabindex', active ? '0' : '-1');
+    if (active && focusTab) btn.focus();
   });
+  if (name === 'tools') refreshTools(true);
 }
 
-function selectTab(name) {
+function selectTab(name, focusTab) {
   ['claude', 'chatgpt', 'gemini', 'stdio', 'funnel'].forEach(function(k) {
     const panel = document.getElementById('tab-' + k);
     const tabBtn = document.getElementById('tabBtn-' + k);
@@ -1065,6 +1213,28 @@ function selectTab(name) {
     panel.hidden = !active;
     tabBtn.classList.toggle('active', active);
     tabBtn.setAttribute('aria-selected', active ? 'true' : 'false');
+    tabBtn.setAttribute('tabindex', active ? '0' : '-1');
+    if (active && focusTab) tabBtn.focus();
+  });
+}
+
+function bindTablistKeyboard(containerSelector, tabSelector, attrName, onSelect) {
+  const container = document.querySelector(containerSelector);
+  if (!container) return;
+  container.addEventListener('keydown', function(event) {
+    const tabs = Array.from(container.querySelectorAll(tabSelector));
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    let next = -1;
+    if (event.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+    else if (event.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = tabs.length - 1;
+    if (next !== -1) {
+      event.preventDefault();
+      const val = tabs[next].getAttribute(attrName);
+      if (val) onSelect(val, true);
+    }
   });
 }
 
@@ -1081,29 +1251,202 @@ function renderTools() {
     return t.kind === activeKindFilter;
   });
   const activeCount = cachedTools.filter(function(t) { return !t.blocked; }).length;
-  badge.textContent = activeCount + ' / ' + cachedTools.length + ' active';
-  if (!filtered.length) {
-    grid.innerHTML = '<div class="empty">No tools match your current filter.</div>';
-    return;
-  }
-  grid.innerHTML = filtered.map(function(t) {
-    const tagCls = t.blocked ? 'off' : t.kind;
-    const tagTxt = t.blocked ? 'blocked' : t.kind;
-    return '<div class="tool-item' + (t.blocked ? ' blocked' : '') + '">' +
-      '<div class="tool-head"><span class="tool-name">' + esc(t.name) + '</span><span class="tag ' + tagCls + '">' + esc(tagTxt) + '</span></div>' +
-      '<div class="tool-desc">' + esc(t.description) + '</div>' +
-      '</div>';
-  }).join('');
+  setTextIfChanged(badge, activeCount + ' / ' + cachedTools.length + ' active');
+
+  reconcileChildren(
+    grid,
+    filtered,
+    function(t) { return t.name; },
+    function() {
+      const item = document.createElement('div');
+      item.className = 'tool-item';
+      const head = document.createElement('div');
+      head.className = 'tool-head';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'tool-name';
+      const tagEl = document.createElement('span');
+      tagEl.className = 'tag';
+      head.appendChild(nameEl);
+      head.appendChild(tagEl);
+      const descEl = document.createElement('div');
+      descEl.className = 'tool-desc';
+      item.appendChild(head);
+      item.appendChild(descEl);
+      return item;
+    },
+    function(node, t) {
+      const tagCls = t.blocked ? 'off' : t.kind;
+      const tagTxt = t.blocked ? 'blocked' : t.kind;
+      node.classList.toggle('blocked', !!t.blocked);
+      const nameEl = node.querySelector('.tool-name');
+      const tagEl = node.querySelector('.tag');
+      const descEl = node.querySelector('.tool-desc');
+      setTextIfChanged(nameEl, t.name);
+      if (tagEl) {
+        tagEl.className = 'tag ' + tagCls;
+        setTextIfChanged(tagEl, tagTxt);
+      }
+      setTextIfChanged(descEl, t.description);
+    },
+    'No tools match your current filter.'
+  );
 }
 
-function renderApprovalsHtml(list) {
-  return list.map(function(a) {
-    return '<div class="job-row">' +
-      '<div class="job-meta"><strong>' + esc(a.id) + '</strong> ' + esc(a.command) + '<br><span class="hint">' + esc(a.reason) + '</span></div>' +
-      '<div><button type="button" class="primary sm" data-approve-id="' + esc(a.id) + '">Approve</button> ' +
-      '<button type="button" class="danger sm" data-deny-id="' + esc(a.id) + '">Deny</button></div>' +
-      '</div>';
-  }).join('');
+function createApprovalNode() {
+  const row = document.createElement('div');
+  row.className = 'approval-row';
+  const head = document.createElement('div');
+  head.className = 'approval-head';
+  const idEl = document.createElement('span');
+  idEl.className = 'approval-id';
+  const actions = document.createElement('div');
+  actions.className = 'approval-actions';
+  const approveBtn = document.createElement('button');
+  approveBtn.type = 'button';
+  approveBtn.className = 'primary sm';
+  const denyBtn = document.createElement('button');
+  denyBtn.type = 'button';
+  denyBtn.className = 'danger sm';
+  denyBtn.textContent = 'Deny';
+  actions.appendChild(approveBtn);
+  actions.appendChild(denyBtn);
+  head.appendChild(idEl);
+  head.appendChild(actions);
+
+  const cmdEl = document.createElement('pre');
+  cmdEl.className = 'approval-cmd';
+  const reasonEl = document.createElement('div');
+  reasonEl.className = 'approval-reason';
+  const tokenRow = document.createElement('div');
+  tokenRow.className = 'approval-token-row';
+  tokenRow.hidden = true;
+  const tokenCode = document.createElement('code');
+  tokenCode.className = 'approval-token-code';
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'sm';
+  copyBtn.textContent = 'Copy Token';
+  tokenRow.appendChild(tokenCode);
+  tokenRow.appendChild(copyBtn);
+
+  row.appendChild(head);
+  row.appendChild(cmdEl);
+  row.appendChild(reasonEl);
+  row.appendChild(tokenRow);
+  return row;
+}
+
+function updateApprovalNode(node, a) {
+  const idEl = node.querySelector('.approval-id');
+  const approveBtn = node.querySelector('.approval-actions button.primary');
+  const denyBtn = node.querySelector('.approval-actions button.danger');
+  const cmdEl = node.querySelector('.approval-cmd');
+  const reasonEl = node.querySelector('.approval-reason');
+  const tokenRow = node.querySelector('.approval-token-row');
+  const tokenCode = node.querySelector('.approval-token-code');
+  const copyBtn = node.querySelector('.approval-token-row button');
+
+  const toolLabel = a.tool ? (' · ' + a.tool) : '';
+  setTextIfChanged(idEl, a.id + toolLabel + (a.approved ? ' (approved)' : ''));
+  setTextIfChanged(cmdEl, a.command);
+  setTextIfChanged(reasonEl, a.reason);
+
+  approveBtn.setAttribute('data-approve-id', a.id);
+  denyBtn.setAttribute('data-deny-id', a.id);
+
+  const memToken = approvedTokensById[a.id];
+  if (a.approved && memToken) {
+    approveBtn.hidden = true;
+    tokenRow.hidden = false;
+    setTextIfChanged(tokenCode, memToken);
+    copyBtn.setAttribute('data-copy-token-id', a.id);
+    copyBtn.hidden = false;
+  } else if (a.approved) {
+    approveBtn.hidden = false;
+    setTextIfChanged(approveBtn, 'Re-issue Token');
+    tokenRow.hidden = false;
+    setTextIfChanged(tokenCode, 'Approved (token hidden after reload — click Re-issue Token to generate a new one)');
+    copyBtn.hidden = true;
+  } else {
+    approveBtn.hidden = false;
+    setTextIfChanged(approveBtn, 'Approve');
+    tokenRow.hidden = true;
+  }
+}
+
+function renderApprovals(list) {
+  const ab = document.getElementById('approvalsBox');
+  const gb = document.getElementById('globalApprovalBanner');
+  const gl = document.getElementById('globalApprovalList');
+  const gc = document.getElementById('globalApprovalCount');
+
+  const activeIds = new Set(list.map(function(a) { return a.id; }));
+  Object.keys(approvedTokensById).forEach(function(id) {
+    if (!activeIds.has(id)) delete approvedTokensById[id];
+  });
+
+  reconcileChildren(ab, list, function(a) { return a.id; }, createApprovalNode, updateApprovalNode, 'No blocked commands awaiting approval.');
+  reconcileChildren(gl, list, function(a) { return a.id; }, createApprovalNode, updateApprovalNode, '');
+
+  if (list.length) {
+    const approvedCount = list.filter(function(a) { return !!a.approved; }).length;
+    const pendingCount = list.length - approvedCount;
+    const parts = [];
+    if (pendingCount > 0) parts.push(pendingCount + ' pending');
+    if (approvedCount > 0) parts.push(approvedCount + ' approved');
+    setTextIfChanged(gc, parts.join(' · '));
+    if (gb) gb.hidden = false;
+  } else {
+    if (gb) gb.hidden = true;
+  }
+}
+
+function renderWorkspaces(list) {
+  const box = document.getElementById('workspacesList');
+  reconcileChildren(
+    box,
+    list || [],
+    function(w) { return w.name; },
+    function() {
+      const row = document.createElement('div');
+      row.className = 'ws-row';
+      const info = document.createElement('div');
+      info.className = 'ws-info';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'ws-name';
+      const pathEl = document.createElement('div');
+      pathEl.className = 'ws-path';
+      info.appendChild(nameEl);
+      info.appendChild(pathEl);
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'danger sm';
+      rmBtn.textContent = 'Remove';
+      row.appendChild(info);
+      row.appendChild(rmBtn);
+      return row;
+    },
+    function(node, w) {
+      const nameEl = node.querySelector('.ws-name');
+      const pathEl = node.querySelector('.ws-path');
+      const rmBtn = node.querySelector('button');
+      const flags = [];
+      if (w.builtin) flags.push('default');
+      if (w.readOnly === true) flags.push('read-only');
+      if (w.shellEnabled === true) flags.push('shell');
+      const suffix = flags.length ? ' [' + flags.join(', ') + ']' : '';
+      setTextIfChanged(nameEl, w.name + suffix);
+      setTextIfChanged(pathEl, w.root);
+      pathEl.title = w.root;
+      if (w.builtin) {
+        rmBtn.hidden = true;
+      } else {
+        rmBtn.hidden = false;
+        rmBtn.setAttribute('data-remove-ws', w.name);
+      }
+    },
+    'No named workspaces configured.'
+  );
 }
 
 async function api(p, body) {
@@ -1123,14 +1466,37 @@ async function api(p, body) {
   return data || {};
 }
 
-async function refreshTools() {
+async function apiGetConditional(p, force) {
+  const headers = { 'x-fxckmcp-admin': ADMIN };
+  if (!force && etagsByUrl[p]) {
+    headers['If-None-Match'] = etagsByUrl[p];
+  }
+  const r = await fetch(p, { headers: headers });
+  if (r.status === 304) return null;
+  const etag = r.headers.get('ETag');
+  if (etag) etagsByUrl[p] = etag;
+  let data = null;
+  try { data = await r.json(); } catch {}
+  if (!r.ok) {
+    const msg = (data && (data.error_description || data.error)) || ('HTTP ' + r.status);
+    throw new Error(msg);
+  }
+  return data || {};
+}
+
+async function refreshTools(force) {
+  if (!force && (document.hidden || activeView !== 'tools')) return;
+  if (toolsInFlight) return;
+  toolsInFlight = true;
   try {
-    const r = await api('/api/tools');
-    if (Array.isArray(r.tools)) {
+    const r = await apiGetConditional('/api/tools', !!force);
+    if (r && Array.isArray(r.tools)) {
       cachedTools = r.tools;
       renderTools();
     }
-  } catch {}
+  } catch {} finally {
+    toolsInFlight = false;
+  }
 }
 
 async function refreshDiagnostics(showToast) {
@@ -1166,7 +1532,7 @@ async function setTunnel(mode) {
   } catch (e) {
     toast('Tunnel switch failed: ' + e.message, true);
   }
-  tick();
+  tick(true);
   refreshDiagnostics(false);
 }
 
@@ -1179,8 +1545,8 @@ async function applyPreset(preset) {
   } catch (e) {
     toast('Preset failed: ' + e.message, true);
   }
-  tick();
-  refreshTools();
+  tick(true);
+  if (activeView === 'tools') refreshTools(true);
 }
 
 async function saveSetting(key, value, checkboxEl, prevChecked) {
@@ -1194,8 +1560,8 @@ async function saveSetting(key, value, checkboxEl, prevChecked) {
     if (checkboxEl) checkboxEl.checked = prevChecked;
     toast('Failed to update ' + key + ': ' + e.message, true);
   }
-  tick();
-  refreshTools();
+  tick(true);
+  if (activeView === 'tools') refreshTools(true);
 }
 
 async function toggleJail(checkboxEl) {
@@ -1217,7 +1583,49 @@ async function setProject(pathOverride) {
   } catch (e) {
     toast('Failed to switch folder: ' + e.message, true);
   }
-  tick();
+  tick(true);
+}
+
+async function addWorkspace() {
+  const nameInput = document.getElementById('wsNameInput');
+  const pathInput = document.getElementById('wsPathInput');
+  const roChk = document.getElementById('wsReadOnlyChk');
+  const shChk = document.getElementById('wsShellChk');
+  const name = nameInput.value.trim();
+  const wsPath = pathInput.value.trim();
+  if (!name || !wsPath) return toast('Enter both workspace name and folder path', true);
+  try {
+    const payload = { name: name, path: wsPath };
+    if (roChk.checked) payload.readOnly = true;
+    if (shChk.checked) payload.shellEnabled = true;
+    const r = await api('/api/workspaces', payload);
+    if (r.success) {
+      nameInput.value = '';
+      pathInput.value = '';
+      roChk.checked = false;
+      shChk.checked = false;
+      toast('Added workspace "' + name + '"');
+      renderWorkspaces(r.workspaces || []);
+    }
+  } catch (e) {
+    toast('Add workspace failed: ' + e.message, true);
+  }
+  tick(true);
+}
+
+async function removeWorkspace(name) {
+  try {
+    const r = await api('/api/workspaces/remove', { name: name });
+    if (r.success) {
+      toast('Removed workspace "' + name + '"');
+      renderWorkspaces(r.workspaces || []);
+    } else {
+      toast('Workspace not found: ' + name, true);
+    }
+  } catch (e) {
+    toast('Remove workspace failed: ' + e.message, true);
+  }
+  tick(true);
 }
 
 async function pickFolder(btn) {
@@ -1230,7 +1638,7 @@ async function pickFolder(btn) {
     toast('Folder picker failed: ' + e.message, true);
   } finally {
     btn.disabled = false; btn.textContent = 'Browse Folder...';
-    tick();
+    tick(true);
   }
 }
 
@@ -1242,27 +1650,47 @@ async function stopJob(id) {
   } catch (e) {
     toast('Failed to stop ' + id + ': ' + e.message, true);
   }
-  tick();
+  tick(true);
 }
 
 async function handleApprovalClick(event) {
+  const copyTokenBtn = event.target.closest('button[data-copy-token-id]');
+  if (copyTokenBtn) {
+    const id = copyTokenBtn.getAttribute('data-copy-token-id');
+    const tok = approvedTokensById[id];
+    if (tok) copyText(tok, copyTokenBtn, 'Approval token copied to clipboard.');
+    else toast('Token unavailable — click Re-issue Token', true);
+    return;
+  }
   const approveBtn = event.target.closest('button[data-approve-id]');
   if (approveBtn) {
     const id = approveBtn.getAttribute('data-approve-id');
     try {
       const r = await api('/api/approve-command', { id: id });
       if (r.success && r.token) {
-        copyText(r.token, approveBtn, 'Approved! One-time token copied to clipboard.');
-      } else toast(r.error || 'Approve failed', true);
-    } catch (e) { toast('Approve failed: ' + e.message, true); }
-    tick();
+        approvedTokensById[id] = r.token;
+        copyText(r.token, approveBtn, 'Approved! One-time token shown inline and copied.');
+      } else {
+        toast(r.error || 'Approve failed', true);
+      }
+    } catch (e) {
+      toast('Approve failed: ' + e.message, true);
+    }
+    tick(true);
     return;
   }
   const denyBtn = event.target.closest('button[data-deny-id]');
   if (denyBtn) {
     const id = denyBtn.getAttribute('data-deny-id');
-    try { await api('/api/deny-command', { id: id }); toast('Denied ' + id); } catch {}
-    tick();
+    try {
+      const r = await api('/api/deny-command', { id: id });
+      if (r.success === false) throw new Error(r.error || 'Request not found');
+      delete approvedTokensById[id];
+      toast('Denied ' + id);
+    } catch (e) {
+      toast('Deny failed: ' + e.message, true);
+    }
+    tick(true);
   }
 }
 
@@ -1274,16 +1702,21 @@ function fmtUptime(s) {
   return h + 'h ' + (m % 60) + 'm';
 }
 
-async function tick() {
+async function tick(force) {
+  if (!force && document.hidden) return;
+  if (tickInFlight) return;
+  tickInFlight = true;
   try {
-    const d = await api('/api/dashboard');
-    document.getElementById('statusText').textContent = 'Online';
-    document.getElementById('ver').textContent = 'v' + d.version;
-    document.getElementById('toolsPill').textContent = String(d.toolsCount);
-    document.getElementById('navCallsCount').textContent = String(d.totalCalls || 0);
+    const d = await apiGetConditional('/api/dashboard', !!force);
+    if (!d) return; // HTTP 304 Not Modified — skip DOM work
+
+    setTextIfChanged(document.getElementById('statusText'), 'Online');
+    setTextIfChanged(document.getElementById('ver'), 'v' + d.version);
+    setTextIfChanged(document.getElementById('toolsPill'), String(d.toolsCount));
+    setTextIfChanged(document.getElementById('navCallsCount'), String(d.totalCalls || 0));
     if (d.port) {
-      document.getElementById('runtimeMeta').textContent = '127.0.0.1:' + d.port + ' · Uptime ' + fmtUptime(d.uptimeSec) + ' · Node v' + (d.nodeVersion || '18+');
-      document.getElementById('funnelCmd').textContent = 'tailscale funnel --bg ' + d.port;
+      setTextIfChanged(document.getElementById('runtimeMeta'), '127.0.0.1:' + d.port + ' · Uptime ' + fmtUptime(d.uptimeSec) + ' · Node v' + (d.nodeVersion || '18+'));
+      setTextIfChanged(document.getElementById('funnelCmd'), 'tailscale funnel --bg ' + d.port);
     }
 
     rawOwnerToken = d.token || '';
@@ -1299,13 +1732,13 @@ async function tick() {
     const tunnelBadge = document.getElementById('tunnelBadge');
     if (d.publicUrl) {
       tunnelBadge.className = 'badge green';
-      tunnelBadge.textContent = 'Tunnel: ' + d.tunnelMode + ' (Live)';
+      setTextIfChanged(tunnelBadge, 'Tunnel: ' + d.tunnelMode + ' (Live)');
     } else if (d.tunnelMode === 'none') {
       tunnelBadge.className = 'badge amber';
-      tunnelBadge.textContent = 'Localhost Only';
+      setTextIfChanged(tunnelBadge, 'Localhost Only');
     } else {
       tunnelBadge.className = 'badge cyan';
-      tunnelBadge.textContent = 'Tunnel: ' + d.tunnelMode + ' (Starting)';
+      setTextIfChanged(tunnelBadge, 'Tunnel: ' + d.tunnelMode + ' (Starting)');
     }
 
     // Update compact 3-step setup strip
@@ -1314,16 +1747,16 @@ async function tick() {
     const step2Desc = document.getElementById('step2Desc');
     if (d.publicUrl) {
       step2.className = 'step-card done';
-      step2Num.textContent = '✓';
-      step2Desc.textContent = 'Live via ' + d.tunnelMode + ' — ready for web AIs.';
+      setTextIfChanged(step2Num, '✓');
+      setTextIfChanged(step2Desc, 'Live via ' + d.tunnelMode + ' — ready for web AIs.');
     } else if (d.tunnelMode === 'none') {
       step2.className = 'step-card pending';
-      step2Num.textContent = '2';
-      step2Desc.textContent = 'Localhost Only. Pick Tailscale or Cloudflare for web AIs.';
+      setTextIfChanged(step2Num, '2');
+      setTextIfChanged(step2Desc, 'Localhost Only. Pick Tailscale or Cloudflare for web AIs.');
     } else {
       step2.className = 'step-card pending';
-      step2Num.textContent = '2';
-      step2Desc.textContent = d.tunnelError || ('Starting ' + d.tunnelMode + '...');
+      setTextIfChanged(step2Num, '2');
+      setTextIfChanged(step2Desc, d.tunnelError || ('Starting ' + d.tunnelMode + '...'));
     }
 
     const step3 = document.getElementById('step-3');
@@ -1331,16 +1764,16 @@ async function tick() {
     const step3Desc = document.getElementById('step3Desc');
     if (d.totalCalls > 0) {
       step3.className = 'step-card done';
-      step3Num.textContent = '✓';
-      step3Desc.textContent = 'Connected! ' + d.totalCalls + ' call' + (d.totalCalls === 1 ? '' : 's') + ' handled.';
+      setTextIfChanged(step3Num, '✓');
+      setTextIfChanged(step3Desc, 'Connected! ' + d.totalCalls + ' call' + (d.totalCalls === 1 ? '' : 's') + ' handled.');
     } else {
       step3.className = 'step-card';
-      step3Num.textContent = '3';
-      step3Desc.textContent = 'Copy your MCP URL & Owner Token below.';
+      setTextIfChanged(step3Num, '3');
+      setTextIfChanged(step3Desc, 'Copy your MCP URL & Owner Token below.');
     }
 
     ['funnel', 'cloudflare', 'none'].forEach(function(m) {
-      document.getElementById('tun-' + m).classList.toggle('active', d.tunnelMode === m);
+      setTogglePressed(document.getElementById('tun-' + m), d.tunnelMode === m);
     });
 
     const isLocalOnly = d.tunnelMode === 'none';
@@ -1349,7 +1782,7 @@ async function tick() {
     document.getElementById('warn-gemini').hidden = !isLocalOnly;
 
     const errEl = document.getElementById('tunnelErr');
-    if (d.tunnelError) { errEl.hidden = false; errEl.textContent = d.tunnelError; }
+    if (d.tunnelError) { errEl.hidden = false; setTextIfChanged(errEl, d.tunnelError); }
     else { errEl.hidden = true; }
 
     document.getElementById('tog-readonly').checked = !!d.readOnly;
@@ -1360,101 +1793,149 @@ async function tick() {
     const isRO = d.readOnly && d.disableShell && !d.skipJail;
     const isCod = !d.readOnly && !d.disableShell && !d.skipJail;
     const isFull = !d.readOnly && !d.disableShell && d.skipJail;
-    document.getElementById('pre-readonly').className = 'preset' + (isRO ? ' active' : '');
-    document.getElementById('pre-coding').className = 'preset' + (isCod ? ' active warn' : '');
-    document.getElementById('pre-fullpc').className = 'preset' + (isFull ? ' active danger' : '');
+    const preRo = document.getElementById('pre-readonly');
+    const preCod = document.getElementById('pre-coding');
+    const preFull = document.getElementById('pre-fullpc');
+    preRo.className = 'preset' + (isRO ? ' active' : '');
+    preRo.setAttribute('aria-pressed', isRO ? 'true' : 'false');
+    preCod.className = 'preset' + (isCod ? ' active warn' : '');
+    preCod.setAttribute('aria-pressed', isCod ? 'true' : 'false');
+    preFull.className = 'preset' + (isFull ? ' active danger' : '');
+    preFull.setAttribute('aria-pressed', isFull ? 'true' : 'false');
 
     const modePill = document.getElementById('modePill');
     const secBadge = document.getElementById('secBadge');
     const dot = document.getElementById('statusDot');
     if (d.skipJail) {
-      modePill.textContent = 'Mode: Full PC';
-      secBadge.className = 'badge red'; secBadge.textContent = 'Jail Disabled';
+      setTextIfChanged(modePill, 'Mode: Full PC');
+      secBadge.className = 'badge red'; setTextIfChanged(secBadge, 'Jail Disabled');
       dot.className = 'dot danger';
     } else if (d.readOnly) {
-      modePill.textContent = 'Mode: Read-Only';
-      secBadge.className = 'badge green'; secBadge.textContent = 'Read-Only Jailed';
+      setTextIfChanged(modePill, 'Mode: Read-Only');
+      secBadge.className = 'badge green'; setTextIfChanged(secBadge, 'Read-Only Jailed');
       dot.className = 'dot';
     } else if (!d.disableShell) {
-      modePill.textContent = 'Mode: Jailed Coding';
-      secBadge.className = 'badge amber'; secBadge.textContent = 'Jailed + Shell';
+      setTextIfChanged(modePill, 'Mode: Jailed Coding');
+      secBadge.className = 'badge amber'; setTextIfChanged(secBadge, 'Jailed + Shell');
       dot.className = 'dot warn';
     } else {
-      modePill.textContent = 'Mode: Safe File Sync';
-      secBadge.className = 'badge green'; secBadge.textContent = 'Jailed (No Shell)';
+      setTextIfChanged(modePill, 'Mode: Safe File Sync');
+      secBadge.className = 'badge green'; setTextIfChanged(secBadge, 'Jailed (No Shell)');
       dot.className = 'dot';
     }
 
     const pInput = document.getElementById('projectInput');
     if (document.activeElement !== pInput) pInput.value = d.project;
-    document.getElementById('recentProjects').innerHTML = (d.recentProjects || []).slice(0, 6).map(function(p) {
-      const label = p.length > 36 ? '...' + p.slice(-33) : p;
-      return '<button type="button" class="chip" title="' + esc(p) + '" data-project="' + esc(p) + '">' + esc(label) + '</button>';
-    }).join('');
+    reconcileChildren(
+      document.getElementById('recentProjects'),
+      (d.recentProjects || []).slice(0, 6),
+      function(p) { return p; },
+      function() {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chip';
+        return b;
+      },
+      function(node, p) {
+        const label = p.length > 36 ? '...' + p.slice(-33) : p;
+        node.title = p;
+        node.setAttribute('data-project', p);
+        setTextIfChanged(node, label);
+      },
+      ''
+    );
+
+    renderWorkspaces(d.workspaces || []);
 
     const m = d.metrics || {};
-    document.getElementById('st-rpm').textContent = m.requestsLastMin || 0;
-    document.getElementById('st-total').textContent = d.totalCalls + ' total calls';
-    document.getElementById('st-lat').textContent = (m.p50Ms || 0) + ' / ' + (m.p95Ms || 0) + 'ms';
-    document.getElementById('st-err').textContent = d.totalErrors + ' errors';
-    document.getElementById('st-gz').textContent = (m.gzipSavingsPct || 0) + '%';
-    document.getElementById('st-bytes').textContent = ((m.gzipSavedBytes || 0) / 1024).toFixed(1) + ' KB saved (' + (m.gzipResponses || 0) + ' gz)';
-    document.getElementById('st-auto').textContent = d.autostartInstalled ? 'Installed' : 'Not Installed';
-    document.getElementById('sessBadge').textContent = d.sseSessions + ' SSE / ' + (d.mcpSessions || 0) + ' MCP Sessions';
+    setTextIfChanged(document.getElementById('st-rpm'), m.requestsLastMin || 0);
+    setTextIfChanged(document.getElementById('st-total'), d.totalCalls + ' total calls');
+    setTextIfChanged(document.getElementById('st-lat'), (m.p50Ms || 0) + ' / ' + (m.p95Ms || 0) + 'ms');
+    setTextIfChanged(document.getElementById('st-err'), d.totalErrors + ' errors');
+    setTextIfChanged(document.getElementById('st-gz'), (m.gzipSavingsPct || 0) + '%');
+    setTextIfChanged(document.getElementById('st-bytes'), ((m.gzipSavedBytes || 0) / 1024).toFixed(1) + ' KB saved (' + (m.gzipResponses || 0) + ' gz)');
+    setTextIfChanged(document.getElementById('st-auto'), d.autostartInstalled ? 'Installed' : 'Not Installed');
+    setTextIfChanged(document.getElementById('sessBadge'), d.sseSessions + ' SSE / ' + (d.mcpSessions || 0) + ' MCP Sessions');
 
-    const cb = document.getElementById('callsBody');
-    if (d.recentCalls && d.recentCalls.length) {
-      cb.innerHTML = d.recentCalls.slice(0, 25).map(function(c) {
+    reconcileChildren(
+      document.getElementById('callsBody'),
+      (d.recentCalls || []).slice(0, 25),
+      function(c) { return c.ts + '|' + c.tool + '|' + c.ms + '|' + (c.ok ? 1 : 0); },
+      function() {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td class="mono"></td><td class="mono"></td><td><span></span></td><td class="mono"></td>';
+        return tr;
+      },
+      function(node, c) {
+        const cells = node.children;
         const dt = c.ts ? new Date(c.ts) : null;
-        const fullTitle = dt && !Number.isNaN(dt.getTime()) ? ' title="' + esc(dt.toLocaleString()) + '"' : '';
-        return '<tr><td class="mono"' + fullTitle + '>' + esc(fmtLocalTime(c.ts)) + '</td><td class="mono">' + esc(c.tool) + '</td><td>' +
-          (c.ok ? '<span class="ok-tag">OK</span>' : '<span class="err-tag">ERR</span>') +
-          '</td><td class="mono">' + c.ms + 'ms</td></tr>';
-      }).join('');
-    }
+        if (dt && !Number.isNaN(dt.getTime())) cells[0].title = dt.toLocaleString();
+        setTextIfChanged(cells[0], fmtLocalTime(c.ts));
+        setTextIfChanged(cells[1], c.tool);
+        const span = cells[2].firstElementChild;
+        if (span) {
+          span.className = c.ok ? 'ok-tag' : 'err-tag';
+          setTextIfChanged(span, c.ok ? 'OK' : 'ERR');
+        }
+        setTextIfChanged(cells[3], c.ms + 'ms');
+      },
+      'No tool calls yet. Connect Claude, ChatGPT, or Gemini in Setup & Safety.'
+    );
 
     const rustPill = document.getElementById('rustPill');
     if (rustPill) {
-      rustPill.textContent = d.rust && d.rust.available
+      setTextIfChanged(rustPill, d.rust && d.rust.available
         ? 'Rust Core (' + (d.rust.callsOk || 0) + ' ops)'
-        : 'Pure Node.js';
+        : 'Pure Node.js');
     }
     if (d.stdioConfig) {
       const sEl = document.getElementById('stdioSnippet');
-      if (sEl) sEl.textContent = JSON.stringify(d.stdioConfig, null, 2);
+      if (sEl) setTextIfChanged(sEl, JSON.stringify(d.stdioConfig, null, 2));
     }
 
-    const pending = Array.isArray(d.pendingApprovals) ? d.pendingApprovals : [];
-    const ab = document.getElementById('approvalsBox');
-    const gb = document.getElementById('globalApprovalBanner');
-    const gl = document.getElementById('globalApprovalList');
-    const gc = document.getElementById('globalApprovalCount');
-    if (pending.length) {
-      const html = renderApprovalsHtml(pending);
-      if (ab) ab.innerHTML = html;
-      if (gl) gl.innerHTML = html;
-      if (gc) gc.textContent = pending.length + ' pending';
-      if (gb) gb.hidden = false;
-    } else {
-      if (ab) ab.innerHTML = '<div class="empty">No blocked commands awaiting approval.</div>';
-      if (gl) gl.innerHTML = '';
-      if (gb) gb.hidden = true;
-    }
+    renderApprovals(Array.isArray(d.pendingApprovals) ? d.pendingApprovals : []);
 
-    const jb = document.getElementById('jobsBox');
-    if (d.jobs && d.jobs.length) {
-      jb.innerHTML = d.jobs.slice(-6).reverse().map(function(j) {
-        return '<div class="job-row">' +
-          '<div class="job-meta"><strong>' + esc(j.id) + '</strong> [' + esc(j.status) + '] ' + esc(j.command) + '</div>' +
-          (j.status === 'running' ? '<button type="button" class="danger sm" data-stop-job="' + esc(j.id) + '">Stop</button>' : '') +
-          '</div>';
-      }).join('');
-    } else {
-      jb.innerHTML = '<div class="empty">No active background jobs.</div>';
-    }
+    reconcileChildren(
+      document.getElementById('jobsBox'),
+      (d.jobs || []).slice(-6).reverse(),
+      function(j) { return j.id; },
+      function() {
+        const row = document.createElement('div');
+        row.className = 'job-row';
+        const meta = document.createElement('div');
+        meta.className = 'job-meta';
+        const strong = document.createElement('strong');
+        const tail = document.createElement('span');
+        meta.appendChild(strong);
+        meta.appendChild(tail);
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'danger sm';
+        stopBtn.textContent = 'Stop';
+        row.appendChild(meta);
+        row.appendChild(stopBtn);
+        return row;
+      },
+      function(node, j) {
+        const strong = node.querySelector('.job-meta strong');
+        const tail = node.querySelector('.job-meta span');
+        const stopBtn = node.querySelector('button');
+        setTextIfChanged(strong, j.id);
+        setTextIfChanged(tail, ' [' + j.status + '] ' + j.command);
+        if (j.status === 'running') {
+          stopBtn.hidden = false;
+          stopBtn.setAttribute('data-stop-job', j.id);
+        } else {
+          stopBtn.hidden = true;
+        }
+      },
+      'No active background jobs.'
+    );
   } catch (e) {
-    document.getElementById('statusText').textContent = 'Disconnected';
+    setTextIfChanged(document.getElementById('statusText'), 'Disconnected');
     document.getElementById('statusDot').className = 'dot danger';
+  } finally {
+    tickInFlight = false;
   }
 }
 
@@ -1462,6 +1943,9 @@ async function tick() {
 document.querySelectorAll('.view-tab[data-view]').forEach(function(btn) {
   btn.addEventListener('click', function() { selectView(btn.getAttribute('data-view')); });
 });
+bindTablistKeyboard('.view-tabs[role="tablist"]', '.view-tab[role="tab"]', 'data-view', selectView);
+bindTablistKeyboard('.tabs[role="tablist"]', '.tab[role="tab"]', 'data-tab', selectTab);
+
 document.getElementById('btnRevealUrl').addEventListener('click', function() {
   mcpUrlRevealed = !mcpUrlRevealed;
   renderUrls();
@@ -1539,6 +2023,13 @@ document.getElementById('recentProjects').addEventListener('click', function(eve
   const btn = event.target.closest('button[data-project]');
   if (btn) setProject(btn.getAttribute('data-project'));
 });
+document.getElementById('btnAddWorkspace').addEventListener('click', function() {
+  addWorkspace();
+});
+document.getElementById('workspacesList').addEventListener('click', function(event) {
+  const btn = event.target.closest('button[data-remove-ws]');
+  if (btn) removeWorkspace(btn.getAttribute('data-remove-ws'));
+});
 document.getElementById('jobsBox').addEventListener('click', function(event) {
   const btn = event.target.closest('button[data-stop-job]');
   if (btn) stopJob(btn.getAttribute('data-stop-job'));
@@ -1550,7 +2041,7 @@ document.querySelectorAll('.filter-pill[data-kind]').forEach(function(btn) {
   btn.addEventListener('click', function() {
     activeKindFilter = btn.getAttribute('data-kind');
     document.querySelectorAll('.filter-pill[data-kind]').forEach(function(b) {
-      b.classList.toggle('active', b === btn);
+      setTogglePressed(b, b === btn);
     });
     renderTools();
   });
@@ -1558,12 +2049,17 @@ document.querySelectorAll('.filter-pill[data-kind]').forEach(function(btn) {
 document.getElementById('btnRunDiag').addEventListener('click', function() {
   refreshDiagnostics(true);
 });
+document.addEventListener('visibilitychange', function() {
+  if (!document.hidden) {
+    tick(false);
+    if (activeView === 'tools') refreshTools(false);
+  }
+});
 
-tick();
-refreshTools();
+tick(true);
 refreshDiagnostics(false);
-setInterval(tick, 2000);
-setInterval(refreshTools, 6000);
+setInterval(function() { tick(false); }, 2000);
+setInterval(function() { refreshTools(false); }, 6000);
 </script>
 </body>
 </html>`;

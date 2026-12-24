@@ -24,6 +24,8 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
+const { createWorkspaceRegistry } = require('./lib/workspaces');
+
 let VERSION = '2.0.5';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || VERSION;
@@ -36,7 +38,7 @@ function flushAndExit(code = 0) {
 
 const args = process.argv.slice(2);
 const cmd = args[0] && !args[0].startsWith('-') ? args[0] : '';
-const SUBCOMMANDS = new Set(['doctor', 'status', 'logs', 'tools', 'url', 'install-autostart', 'uninstall-autostart', 'help']);
+const SUBCOMMANDS = new Set(['doctor', 'status', 'logs', 'tools', 'url', 'workspace', 'install-autostart', 'uninstall-autostart', 'help']);
 const subcommand = SUBCOMMANDS.has(cmd) ? cmd : '';
 
 function argValue(name, fallback) {
@@ -44,8 +46,22 @@ function argValue(name, fallback) {
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback;
 }
 
+function parsePort(raw, sourceLabel = 'port') {
+  const str = String(raw ?? '').trim();
+  if (!/^\d+$/.test(str)) {
+    console.error(`Invalid ${sourceLabel}: "${raw}" (must be an integer between 1 and 65535)`);
+    process.exit(1);
+  }
+  const n = Number(str);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    console.error(`Invalid ${sourceLabel}: "${raw}" (must be an integer between 1 and 65535)`);
+    process.exit(1);
+  }
+  return n;
+}
+
 const fxckMcpHome = process.env.FXCKMCP_HOME || path.join(os.homedir(), '.fxckmcp');
-let PORT = Number(argValue('--port', process.env.FXCKMCP_PORT || '9494'));
+let PORT = 9494;
 
 function printHelp() {
   console.log(`FxckMcp v${VERSION} — Give Claude Web, ChatGPT, and Gemini Web safe access to your PC over MCP.
@@ -56,6 +72,9 @@ Usage:
   fxckmcp status [--port 9494] [--json]
   fxckmcp url [--port 9494] [--raw] [--json]
   fxckmcp tools [--port 9494] [--json]
+  fxckmcp workspace list [--json]
+  fxckmcp workspace add <name> <folder> [--read-only] [--enable-shell]
+  fxckmcp workspace remove <name>
   fxckmcp logs [--lines 50]
   fxckmcp install-autostart [project-folder] [--port 9494] [--funnel] [--enable-shell] [--read-only]
   fxckmcp uninstall-autostart
@@ -94,6 +113,13 @@ if (args.includes('-v') || args.includes('--version')) {
   console.log(`fxckmcp v${VERSION}`);
   flushAndExit(0);
   return;
+}
+
+const portArgIdx = args.indexOf('--port');
+if (portArgIdx >= 0) {
+  PORT = parsePort(args[portArgIdx + 1], '--port');
+} else if (process.env.FXCKMCP_PORT !== undefined && process.env.FXCKMCP_PORT !== '') {
+  PORT = parsePort(process.env.FXCKMCP_PORT, 'FXCKMCP_PORT');
 }
 
 function checkPortFree(port) {
@@ -294,10 +320,23 @@ function escapeXml(s) {
 }
 
 function escapeSystemdArg(s) {
-  return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%') + '"';
+  return '"' + String(s)
+    .replace(/[\r\n]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/%/g, '%%')
+    .replace(/\$/g, () => '$$') + '"';
 }
 
 function installAutostart() {
+  if (process.platform === 'android') {
+    console.error('Automatic systemd/launchd autostart is not available on Android/Termux.');
+    console.error('Use Termux:Boot instead: install Termux:Boot and create ~/.termux/boot/fxckmcp.sh containing:');
+    console.error(`  #!/data/data/com.termux/files/usr/bin/sh`);
+    console.error(`  termux-wake-lock`);
+    console.error(`  node "${path.join(__dirname, 'fxckmcp.js')}" --port ${PORT} --no-open &`);
+    process.exit(1);
+  }
   const passthrough = args.slice(1).filter((a) => a !== 'install-autostart');
   const folderArg = passthrough.find((a, idx) => !a.startsWith('--') && passthrough[idx - 1] !== '--port' && passthrough[idx - 1] !== '--token');
   const targetDir = path.resolve(folderArg || process.cwd());
@@ -362,7 +401,12 @@ ${progArgs}
 `;
     fs.writeFileSync(plistPath, plist, 'utf8');
     spawnSync('launchctl', ['unload', plistPath], { stdio: 'ignore' });
-    spawnSync('launchctl', ['load', plistPath], { stdio: 'ignore' });
+    const loadRes = spawnSync('launchctl', ['load', plistPath], { encoding: 'utf8' });
+    if (loadRes.error || loadRes.status !== 0) {
+      const detail = loadRes.error ? loadRes.error.message : (loadRes.stderr || loadRes.stdout || `exit code ${loadRes.status}`).trim();
+      console.error(`Failed to load macOS LaunchAgent (${plistPath}): ${detail}`);
+      process.exit(1);
+    }
     console.log(`Installed macOS LaunchAgent: ${plistPath}`);
     process.exit(0);
   }
@@ -385,8 +429,18 @@ RestartSec=5
 WantedBy=default.target
 `;
   fs.writeFileSync(unitPath, unit, 'utf8');
-  spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
-  spawnSync('systemctl', ['--user', 'enable', '--now', 'fxckmcp.service'], { stdio: 'ignore' });
+  const reloadRes = spawnSync('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8' });
+  if (reloadRes.error || reloadRes.status !== 0) {
+    const detail = reloadRes.error ? reloadRes.error.message : (reloadRes.stderr || reloadRes.stdout || `exit code ${reloadRes.status}`).trim();
+    console.error(`Failed to reload systemd user daemon (${unitPath}): ${detail}`);
+    process.exit(1);
+  }
+  const enableRes = spawnSync('systemctl', ['--user', 'enable', '--now', 'fxckmcp.service'], { encoding: 'utf8' });
+  if (enableRes.error || enableRes.status !== 0) {
+    const detail = enableRes.error ? enableRes.error.message : (enableRes.stderr || enableRes.stdout || `exit code ${enableRes.status}`).trim();
+    console.error(`Failed to enable/start fxckmcp.service (${unitPath}): ${detail}`);
+    process.exit(1);
+  }
   console.log(`Installed Linux systemd user service: ${unitPath}`);
   process.exit(0);
 }
@@ -466,7 +520,7 @@ async function runUrl() {
   } catch {}
   const base = (health && health.publicUrl) ? String(health.publicUrl).replace(/\/+$/, '') : `http://127.0.0.1:${PORT}`;
   const mcpUrl = token ? `${base}/mcp/${token}` : `${base}/mcp`;
-  const sseUrl = token ? `${base}/sse/${token}` : `${base}/sse`;
+  const sseUrl = token ? `${base}/sse?token=${token}` : `${base}/sse`;
   const dashboardUrl = `http://127.0.0.1:${PORT}`;
   if (wantRaw) {
     console.log(mcpUrl);
@@ -537,11 +591,72 @@ async function runTools() {
   flushAndExit(0);
 }
 
+function runWorkspace() {
+  const action = args[1] || 'list';
+  const wantJson = args.includes('--json');
+  const registry = createWorkspaceRegistry(fxckMcpHome, () => process.cwd());
+  try {
+    if (action === 'list') {
+      const items = registry.list();
+      if (wantJson) {
+        console.log(JSON.stringify({ workspaces: items }, null, 2));
+      } else {
+        console.log(`FxckMcp Named Workspaces (${items.length}):`);
+        for (const w of items) {
+          const flags = [];
+          if (w.builtin) flags.push('default');
+          if (w.readOnly === true) flags.push('read-only');
+          if (w.readOnly === false) flags.push('read-write');
+          if (w.shellEnabled === true) flags.push('shell-on');
+          if (w.shellEnabled === false) flags.push('shell-off');
+          console.log(`  ${w.name.padEnd(16)} ${w.root}${flags.length ? ` [${flags.join(', ')}]` : ''}`);
+        }
+      }
+      return flushAndExit(0);
+    }
+    if (action === 'add') {
+      const name = args[2];
+      const folder = args[3];
+      if (!name || !folder) {
+        console.error('Usage: fxckmcp workspace add <name> <folder> [--read-only] [--enable-shell]');
+        return flushAndExit(1);
+      }
+      const readOnly = args.includes('--read-only') ? true : (args.includes('--read-write') ? false : null);
+      const shellEnabled = args.includes('--enable-shell') ? true : (args.includes('--disable-shell') ? false : null);
+      const added = registry.add(name, folder, { readOnly, shellEnabled });
+      if (wantJson) console.log(JSON.stringify({ ok: true, workspace: added }, null, 2));
+      else console.log(`Added workspace "${added.name}" -> ${added.root}`);
+      return flushAndExit(0);
+    }
+    if (action === 'remove' || action === 'rm') {
+      const name = args[2];
+      if (!name) {
+        console.error('Usage: fxckmcp workspace remove <name>');
+        return flushAndExit(1);
+      }
+      const removed = registry.remove(name);
+      if (!removed) {
+        console.error(`Workspace not found: ${name}`);
+        return flushAndExit(1);
+      }
+      if (wantJson) console.log(JSON.stringify({ ok: true, removed: name }, null, 2));
+      else console.log(`Removed workspace "${name}"`);
+      return flushAndExit(0);
+    }
+    console.error(`Unknown workspace action: ${action} (expected list, add, or remove)`);
+    return flushAndExit(1);
+  } catch (err) {
+    console.error(err.message || String(err));
+    return flushAndExit(1);
+  }
+}
+
 if (subcommand === 'doctor') { runDoctor(); return; }
 if (subcommand === 'status') { runStatus(); return; }
 if (subcommand === 'logs') { runLogs(); return; }
 if (subcommand === 'tools') { runTools(); return; }
 if (subcommand === 'url') { runUrl(); return; }
+if (subcommand === 'workspace') { runWorkspace(); return; }
 if (subcommand === 'install-autostart') { installAutostart(); return; }
 if (subcommand === 'uninstall-autostart') { uninstallAutostart(); return; }
 
