@@ -1,7 +1,7 @@
 # AGENTS.md — Guide for AI Coding Agents Working on FxckMcp
 
 ## Project Overview
-**FxckMcp v2.0.4** (`zackruce/fxckmcp`) is a zero-dependency Node.js (>= 18) + optional zero-crate Rust acceleration core (`rust-core/`) MCP server and local dark-mode web dashboard that gives browser-based and desktop AI clients (**Claude Web**, **ChatGPT**, **Gemini Web**, **Claude Desktop**, **Cursor**) safe, controlled access to a local PC over MCP (Streamable HTTP, legacy SSE, local `--stdio`, and OAuth 2.1 with PKCE).
+**FxckMcp v2.0.5** (`zackruce/fxckmcp`) is a zero-dependency Node.js (>= 18) + optional zero-crate Rust acceleration core (`rust-core/`) MCP server and local dark-mode web dashboard that gives browser-based and desktop AI clients (**Claude Web**, **ChatGPT**, **Gemini Web**, **Claude Desktop**, **Cursor**) safe, controlled access to a local PC over MCP (Streamable HTTP, legacy SSE, local `--stdio`, and OAuth 2.1 with PKCE).
 
 ## Repository Layout
 - `fxckmcp.js` — CLI entrypoint & launcher (`fxckmcp [folder]`, `--stdio`, `doctor`, `status`, `url`, `tools`, `logs`, `install-autostart`, `uninstall-autostart`).

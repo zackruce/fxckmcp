@@ -19,7 +19,7 @@
   <circle cx="24" cy="20" r="6" fill="#ef4444"/>
   <circle cx="44" cy="20" r="6" fill="#f59e0b"/>
   <circle cx="64" cy="20" r="6" fill="#22c55e"/>
-  <text x="600" y="24" text-anchor="middle" class="mono" font-size="12.5" fill="#94a3b8">fxckmcp.js v2.0.4 — Rust Core + Zero-Dependency Node.js · 127.0.0.1:9494</text>
+  <text x="600" y="24" text-anchor="middle" class="mono" font-size="12.5" fill="#94a3b8">fxckmcp.js v2.0.5 — Rust Core + Zero-Dependency Node.js · 127.0.0.1:9494</text>
 
   <g transform="translate(992, 9)">
     <rect width="188" height="22" rx="11" fill="#052e16" stroke="#22c55e" stroke-opacity="0.6"/>
@@ -30,7 +30,7 @@
   <g class="mono" font-size="13.5">
     <text x="28" y="76" fill="#22d3ee">$</text>
     <text x="50" y="76" fill="#f8fafc">node fxckmcp.js doctor</text>
-    <text x="50" y="100" fill="#4ade80">✓ Node.js 18+ OK · Rust Core v2.0.4 OK · Git OK · Tailscale OK · 0 npm deps</text>
+    <text x="50" y="100" fill="#4ade80">✓ Node.js 18+ OK · Rust Core v2.0.5 OK · Git OK · Tailscale OK · 0 npm deps</text>
 
     <text x="28" y="134" fill="#22d3ee">$</text>
     <text x="50" y="134" fill="#f8fafc">node fxckmcp.js . --funnel</text>

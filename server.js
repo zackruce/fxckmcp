@@ -42,7 +42,7 @@ const { checkCommandSafety, createApprovalManager, createToolHistory } = require
 const { MCP_APP_MIME, APP_RESOURCES, renderAppHtml } = require('./lib/mcp-apps');
 const { compileRegex, compileGlob } = require('./lib/safe-matcher');
 
-let VERSION = '2.0.4';
+let VERSION = '2.0.5';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || VERSION;
 } catch {}

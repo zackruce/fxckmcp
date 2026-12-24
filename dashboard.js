@@ -498,7 +498,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <div class="brand">
       <div class="logo" aria-hidden="true">FX</div>
       <div>
-        <h1>FxckMcp <span id="ver" class="ver">v2.0.4</span></h1>
+        <h1>FxckMcp <span id="ver" class="ver">v2.0.5</span></h1>
         <div class="sub">Private local PC bridge for Claude, ChatGPT, Gemini &amp; local AI tools</div>
       </div>
     </div>

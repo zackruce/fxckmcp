@@ -1,6 +1,6 @@
 [package]
 name = "fxckmcp-core"
-version = "2.0.4"
+version = "2.0.5"
 edition = "2021"
 description = "Zero-dependency Rust acceleration engine for FxckMcp (linear-time regex, parallel search, fuzzy Levenshtein diff, reverse tail, fast tree/walk, OS process list)"
 license = "MIT"
