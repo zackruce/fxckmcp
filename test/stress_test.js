@@ -256,6 +256,108 @@ async function main() {
       assert.strictEqual(tunDash.status, 404);
     });
 
+    await test('Loopback admin guard enforces TCP peer address and CLI --host/--port precedence', async () => {
+      const peerPort = PORT + 7;
+      const peerToken = crypto.randomBytes(16).toString('hex');
+      const peerServer = spawn(
+        process.execPath,
+        [path.join(ROOT, 'server.js'), PROJECT_DIR, '--host', '0.0.0.0', '--port', String(peerPort), '--no-tunnel'],
+        {
+          env: {
+            ...process.env,
+            FXCKMCP_HOST: '127.0.0.1',
+            FXCKMCP_PORT: String(peerPort + 100),
+            FXCKMCP_TOKEN: peerToken,
+            FXCKMCP_TUNNEL: 'none',
+            FXCKMCP_HOME: HOME_DIR,
+            FXCKMCP_LOG_DIR: LOG_DIR,
+            FXCKMCP_NO_RUST: '1'
+          },
+          stdio: 'ignore'
+        }
+      );
+
+      const rawReq = (hostname, port, method, urlPath, headers = {}, body = null) =>
+        new Promise((resolve, reject) => {
+          const payload = body !== null ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+          const h = { ...headers };
+          if (payload) {
+            h['Content-Type'] = 'application/json';
+            h['Content-Length'] = payload.length;
+          }
+          const r = http.request({ hostname, port, path: urlPath, method, headers: h }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString('utf8');
+              let json = null;
+              try { json = JSON.parse(text); } catch {}
+              resolve({ status: res.statusCode, text, json });
+            });
+          });
+          r.on('error', reject);
+          if (payload) r.write(payload);
+          r.end();
+        });
+
+      try {
+        // Wait for server on --port (proving --port overrides FXCKMCP_PORT)
+        let ready = false;
+        for (let i = 0; i < 40; i++) {
+          try {
+            const h = await rawReq('127.0.0.1', peerPort, 'GET', '/health');
+            if (h.status === 200) { ready = true; break; }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert(ready, 'Peer test server failed to start on CLI --port (precedence check failed)');
+
+        // Loopback 127.0.0.1 admin access succeeds
+        const localDash = await rawReq('127.0.0.1', peerPort, 'GET', '/');
+        assert.strictEqual(localDash.status, 200);
+        const secretMatch = localDash.text.match(/const ADMIN = '([0-9a-f]{64})'/);
+        assert(secretMatch, 'Expected admin secret on loopback /');
+        const peerAdminSecret = secretMatch[1];
+
+        const localApi = await rawReq('127.0.0.1', peerPort, 'GET', '/api/dashboard', { 'x-fxckmcp-admin': peerAdminSecret });
+        assert.strictEqual(localApi.status, 200);
+
+        // Find a non-loopback IPv4 interface to verify remote TCP peers fail closed even with spoofed Host: 127.0.0.1
+        let nonLoopbackIp = null;
+        for (const ifaces of Object.values(os.networkInterfaces())) {
+          for (const iface of ifaces || []) {
+            if (iface.family === 'IPv4' && !iface.internal && iface.address && !iface.address.startsWith('127.')) {
+              nonLoopbackIp = iface.address;
+              break;
+            }
+          }
+          if (nonLoopbackIp) break;
+        }
+        if (nonLoopbackIp) {
+          const spoofHost = { Host: `127.0.0.1:${peerPort}` };
+          const rHealth = await rawReq(nonLoopbackIp, peerPort, 'GET', '/health', spoofHost);
+          assert.strictEqual(rHealth.status, 404, `Non-loopback peer must get 404 on /health, got ${rHealth.status}`);
+          const rRoot = await rawReq(nonLoopbackIp, peerPort, 'GET', '/', spoofHost);
+          assert.strictEqual(rRoot.status, 404, `Non-loopback peer must get 404 on /, got ${rRoot.status}`);
+          const rApi = await rawReq(nonLoopbackIp, peerPort, 'GET', '/api/dashboard', { ...spoofHost, 'x-fxckmcp-admin': peerAdminSecret });
+          assert.strictEqual(rApi.status, 404, `Non-loopback peer must get 404 on /api/dashboard, got ${rApi.status}`);
+
+          // Authenticated MCP endpoint still works over non-loopback TCP (e.g. Docker port forwarding)
+          const rMcp = await rawReq(
+            nonLoopbackIp,
+            peerPort,
+            'POST',
+            '/mcp',
+            { ...spoofHost, Authorization: `Bearer ${peerToken}` },
+            { jsonrpc: '2.0', id: 1, method: 'ping' }
+          );
+          assert.strictEqual(rMcp.status, 200, `Authenticated /mcp must still work over non-loopback peer, got ${rMcp.status}`);
+        }
+      } finally {
+        try { peerServer.kill('SIGTERM'); } catch {}
+      }
+    });
+
     await test('Auth rejection (401) on /mcp, /sse, /call, /api/dashboard', async () => {
       assert.strictEqual((await req('POST', '/mcp', { body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status, 401);
       assert.strictEqual((await req('GET', '/sse')).status, 401);
@@ -812,6 +914,65 @@ async function main() {
       assert(rm.json.result.content.some((c) => c.type === 'image' && c.mimeType === 'image/png'));
     });
 
+    await test('read_files enforces batch/image caps, oversized image errors, and MAX_TOOL_OUTPUT on __mcpContent', async () => {
+      // 1. Batch count cap (> 50 paths)
+      const tooManyPaths = Array.from({ length: 51 }, () => 'hello.txt');
+      const rBatch = await mcpPost({
+        jsonrpc: '2.0', id: 2003, method: 'tools/call',
+        params: { name: 'read_files', arguments: { paths: tooManyPaths } }
+      });
+      assert.strictEqual(rBatch.json.result.isError, true, 'read_files must reject >50 paths');
+      assert(rBatch.json.result.content[0].text.includes('Too many files'));
+
+      // 2. Oversized image (> 10 MB) records per-file [error] and never falls through to readTextFile
+      const hugePngPath = path.join(PROJECT_DIR, 'huge_oversized.png');
+      const hugeBuf = Buffer.alloc(10 * 1024 * 1024 + 64);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(hugeBuf, 0);
+      fs.writeFileSync(hugePngPath, hugeBuf);
+      try {
+        const rHuge = await mcpPost({
+          jsonrpc: '2.0', id: 2004, method: 'tools/call',
+          params: { name: 'read_files', arguments: { paths: ['hello.txt', 'huge_oversized.png'] } }
+        });
+        assert.strictEqual(rHuge.json.result.isError, false);
+        const hugeText = rHuge.json.result.content[0].text;
+        assert(hugeText.includes('===== hello.txt ====='), 'Earlier valid file should still be returned');
+        assert(hugeText.includes('[error] Image too large'), `Expected image size error, got: ${hugeText.slice(0, 300)}`);
+      } finally {
+        try { fs.unlinkSync(hugePngPath); } catch {}
+      }
+
+      // 3. Image count cap (> 10 images per batch)
+      const elevenImages = Array.from({ length: 11 }, () => 'pixel.png');
+      const rImgCap = await mcpPost({
+        jsonrpc: '2.0', id: 2005, method: 'tools/call',
+        params: { name: 'read_files', arguments: { paths: elevenImages } }
+      });
+      assert.strictEqual(rImgCap.json.result.isError, false);
+      const returnedImages = rImgCap.json.result.content.filter((c) => c.type === 'image');
+      assert.strictEqual(returnedImages.length, 10, `Expected max 10 image blocks, got ${returnedImages.length}`);
+      const imgCapText = rImgCap.json.result.content.find((c) => c.type === 'text').text;
+      assert(imgCapText.includes('[error] Too many images'), `Expected image count error, got: ${imgCapText}`);
+
+      // 4. MAX_TOOL_OUTPUT enforcement on __mcpContent mixed image + >450k text response
+      const hugeTextPath = path.join(PROJECT_DIR, 'huge_text_block.txt');
+      fs.writeFileSync(hugeTextPath, 'A'.repeat(500000), 'utf8');
+      try {
+        const rMixed = await mcpPost({
+          jsonrpc: '2.0', id: 2006, method: 'tools/call',
+          params: { name: 'read_files', arguments: { paths: ['huge_text_block.txt', 'pixel.png'] } }
+        });
+        assert.strictEqual(rMixed.json.result.isError, false);
+        const textBlock = rMixed.json.result.content.find((c) => c.type === 'text');
+        const imgBlock = rMixed.json.result.content.find((c) => c.type === 'image');
+        assert(imgBlock && imgBlock.mimeType === 'image/png', 'Image block must remain intact');
+        assert(textBlock.text.length < 460000, `Mixed __mcpContent text bypassed MAX_TOOL_OUTPUT: ${textBlock.text.length} chars`);
+        assert(textBlock.text.includes('truncated'), 'Expected truncation notice in capped __mcpContent text');
+      } finally {
+        try { fs.unlinkSync(hugeTextPath); } catch {}
+      }
+    });
+
     await test('v2.0.0 Native Office & PDF: write_document, read_document, edit DOCX XML, XLSX range/search, PDF extract', async () => {
       // DOCX create -> read -> outline -> edit -> read
       const wDocx = await mcpPost({
@@ -904,7 +1065,7 @@ async function main() {
     });
 
     await test('v2.0.0 Smarter edit_file (CRLF preserve, expected_replacements, fuzzy hint) & negative start_line tail', async () => {
-      // CRLF preservation
+      // CRLF preservation (including direct single-line match replaced with multiline LF new_text)
       fs.writeFileSync(path.join(PROJECT_DIR, 'crlf.txt'), 'foo\r\nbar\r\nfoo\r\n', 'utf8');
       const eMulti = await mcpPost({
         jsonrpc: '2.0', id: 2020, method: 'tools/call',
@@ -913,6 +1074,24 @@ async function main() {
       assert.strictEqual(eMulti.json.result.isError, false);
       const afterCrlf = fs.readFileSync(path.join(PROJECT_DIR, 'crlf.txt'), 'utf8');
       assert.strictEqual(afterCrlf, 'FOO\r\nbar\r\nFOO\r\n', 'Expected CRLF line endings to be preserved');
+
+      const eDirectMultiline = await mcpPost({
+        jsonrpc: '2.0', id: 2023, method: 'tools/call',
+        params: { name: 'edit_file', arguments: { path: 'crlf.txt', old_text: 'bar', new_text: 'bar1\nbar2' } }
+      });
+      assert.strictEqual(eDirectMultiline.json.result.isError, false);
+      const afterDirectCrlf = fs.readFileSync(path.join(PROJECT_DIR, 'crlf.txt'), 'utf8');
+      assert.strictEqual(afterDirectCrlf, 'FOO\r\nbar1\r\nbar2\r\nFOO\r\n', 'Expected direct multiline LF replacement to preserve CRLF');
+
+      // Empty old_text must be rejected immediately without freezing the event loop
+      const tEmpty0 = Date.now();
+      const eEmpty = await mcpPost({
+        jsonrpc: '2.0', id: 2024, method: 'tools/call',
+        params: { name: 'edit_file', arguments: { path: 'crlf.txt', old_text: '', new_text: 'X' } }
+      });
+      assert(Date.now() - tEmpty0 < 500, 'Empty old_text took too long');
+      assert.strictEqual(eEmpty.json.result.isError, true, 'Empty old_text must return error');
+      assert(eEmpty.json.result.content[0].text.includes('non-empty string'));
 
       // Fuzzy Levenshtein closest-match hint on miss
       const eMiss = await mcpPost({
@@ -958,21 +1137,80 @@ async function main() {
       });
       assert.strictEqual(stop.json.result.isError, false);
 
-      // ReDoS probe: (a+)+$ against 60 'a's + '!' must complete rapidly (<1500ms) without hanging
+      // Detect active Rust availability from /health instead of assuming from FXCKMCP_NO_RUST alone
+      const healthInfo = await req('GET', '/health');
+      const rustAvailable = Boolean(healthInfo.json && healthInfo.json.rust && healthInfo.json.rust.available);
+
+      // ReDoS probes: both Rust NFA and pure-Node Thompson NFA must evaluate catastrophic patterns in linear time
       fs.writeFileSync(path.join(PROJECT_DIR, 'redos.txt'), 'a'.repeat(60) + '!\n', 'utf8');
-      const t0 = Date.now();
-      const rd = await mcpPost({
-        jsonrpc: '2.0', id: 2033, method: 'tools/call',
-        params: { name: 'search_files', arguments: { query: '(a+)+$', regex: true, file_pattern: 'redos.txt' } }
-      });
-      const elapsed = Date.now() - t0;
-      assert(elapsed < 1500, `ReDoS probe took too long: ${elapsed}ms`);
-      // In Rust mode: linear NFA returns no match cleanly; in Node fallback mode: safely rejected
-      if (process.env.FXCKMCP_NO_RUST === '1') {
-        assert.strictEqual(rd.json.result.isError, true, 'Node fallback must reject catastrophic regex');
-      } else {
-        assert.strictEqual(rd.json.result.isError, false, 'Rust NFA must evaluate (a+)+$ in linear time');
+      for (const [idx, pattern] of ['(a+)+$', '(a|aa)+$', '((a)+)+$', '([a-z]|[a-z])+$'].entries()) {
+        const t0 = Date.now();
+        const rd = await mcpPost({
+          jsonrpc: '2.0', id: 2033 + idx, method: 'tools/call',
+          params: { name: 'search_files', arguments: { query: pattern, regex: true, file_pattern: 'redos.txt' } }
+        });
+        const elapsed = Date.now() - t0;
+        assert(elapsed < 1500, `ReDoS probe ${pattern} took too long: ${elapsed}ms`);
+        assert.strictEqual(rd.json.result.isError, false, `Linear-time NFA (${rustAvailable ? 'Rust' : 'Node'}) must evaluate ${pattern} cleanly`);
+        assert.strictEqual(rd.json.result.content[0].text, 'No matches.');
       }
+
+      // Pathological glob in find_files & search_files must complete in polynomial time
+      const evilGlob = '*a*a*a*a*a*a*a*a*a*a*a*a*b';
+      const tGlob0 = Date.now();
+      const gf = await mcpPost({
+        jsonrpc: '2.0', id: 2037, method: 'tools/call',
+        params: { name: 'find_files', arguments: { pattern: evilGlob } }
+      });
+      assert(Date.now() - tGlob0 < 1000, 'Pathological glob in find_files took too long');
+      assert.strictEqual(gf.json.result.isError, false);
+
+      // In pure-Node fallback mode, backtracking-only syntax (backreferences / lookarounds) must fail fast with a clear error
+      if (!rustAvailable) {
+        const br = await mcpPost({
+          jsonrpc: '2.0', id: 2038, method: 'tools/call',
+          params: { name: 'search_files', arguments: { query: '(a)\\1', regex: true, file_pattern: 'redos.txt' } }
+        });
+        assert.strictEqual(br.json.result.isError, true, 'Backreference must fail fast in pure-Node NFA');
+        assert(br.json.result.content[0].text.toLowerCase().includes('backreference'));
+
+        const la = await mcpPost({
+          jsonrpc: '2.0', id: 2039, method: 'tools/call',
+          params: { name: 'search_files', arguments: { query: '(?=a)a', regex: true, file_pattern: 'redos.txt' } }
+        });
+        assert.strictEqual(la.json.result.isError, true, 'Lookahead must fail fast in pure-Node NFA');
+        assert(la.json.result.content[0].text.toLowerCase().includes('lookahead'));
+      }
+
+      // Direct unit parity & performance checks for lib/safe-matcher.js
+      const { compileRegex, globMatch } = require(path.join(ROOT, 'lib', 'safe-matcher'));
+      const evilInput = 'a'.repeat(60) + '!';
+      for (const pattern of ['(a+)+$', '(a|aa)+$', '((a)+)+$', '([a-z]|[a-z])+$']) {
+        const re = compileRegex(pattern);
+        const ts = Date.now();
+        assert.strictEqual(re.isMatch(evilInput), false);
+        assert(Date.now() - ts < 50, `safe-matcher ${pattern} exceeded 50ms`);
+      }
+      const featRe = compileRegex('\\bfunction\\s+[a-z_]\\w*\\(', { caseInsensitive: true });
+      assert.strictEqual(featRe.isMatch('async FUNCTION my_helper(x) {'), true);
+      assert.strictEqual(featRe.isMatch('myfunction helper('), false);
+      assert.throws(() => compileRegex('(a)\\1'), /backreference/i);
+      assert.throws(() => compileRegex('(?=a)a'), /lookahead/i);
+      assert.throws(() => compileRegex('(?<=a)b'), /lookbehind/i);
+
+      // Glob parity cases mirroring rust-core/src/regex_engine.rs
+      assert.strictEqual(globMatch('*.js', 'src/utils/foo.js'), true);
+      assert.strictEqual(globMatch('*.js', 'server.js'), true);
+      assert.strictEqual(globMatch('*.js', 'server.json'), false);
+      assert.strictEqual(globMatch('src/**/*.ts', 'src/a/b/c.ts'), true);
+      assert.strictEqual(globMatch('src/**/*.ts', 'src/index.ts'), true);
+      assert.strictEqual(globMatch('src/**/foo.ts', 'src/foo.ts'), true);
+      assert.strictEqual(globMatch('src/**/foo.ts', 'src/a/b/foo.ts'), true);
+      assert.strictEqual(globMatch('src/**/foo.ts', 'src/barfoo.ts'), false);
+      assert.strictEqual(globMatch('src/*.ts', 'src/a/b.ts'), false);
+      const tGlobUnit = Date.now();
+      assert.strictEqual(globMatch('*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b', 'a'.repeat(200)), false);
+      assert(Date.now() - tGlobUnit < 20, 'safe-matcher glob exceeded 20ms');
     });
 
     await test('v2.0.0 Interactive process REPL (interact_with_process) & OS process tools (list_processes, kill_process)', async () => {

@@ -42,6 +42,7 @@ jobs:
           node --check lib/documents.js
           node --check lib/safety.js
           node --check lib/mcp-apps.js
+          node --check lib/safe-matcher.js
           node --check test/stress_test.js
 
       - name: Verify PowerShell 5.1 script syntax (Windows)

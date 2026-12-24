@@ -16,7 +16,6 @@ RUN mkdir -p /workspace /home/fxckmcp/.fxckmcp /app/logs && chown -R fxckmcp:fxc
 USER fxckmcp
 ENV FXCKMCP_HOME=/home/fxckmcp/.fxckmcp \
     FXCKMCP_HOST=0.0.0.0 \
-    FXCKMCP_PORT=9494 \
     FXCKMCP_TUNNEL=none
 EXPOSE 9494
 VOLUME ["/workspace"]

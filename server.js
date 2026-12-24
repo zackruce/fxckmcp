@@ -40,6 +40,7 @@ const { createRustBridge } = require('./lib/rust-bridge');
 const { detectImageMime, readDocx, writeDocx, editDocxText, readSpreadsheet, writeSpreadsheet, readPdf, writePdf } = require('./lib/documents');
 const { checkCommandSafety, createApprovalManager, createToolHistory } = require('./lib/safety');
 const { MCP_APP_MIME, APP_RESOURCES, renderAppHtml } = require('./lib/mcp-apps');
+const { compileRegex, compileGlob } = require('./lib/safe-matcher');
 
 let VERSION = '2.0.4';
 try {
@@ -80,8 +81,8 @@ function argValue(name, fallback) {
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback;
 }
 const fxckMcpHome = process.env.FXCKMCP_HOME || path.join(os.homedir(), '.fxckmcp');
-const BIND_HOST = process.env.FXCKMCP_HOST || argValue('--host', '127.0.0.1');
-const PORT = Number(process.env.FXCKMCP_PORT || argValue('--port', '9494'));
+const BIND_HOST = argValue('--host', process.env.FXCKMCP_HOST || '127.0.0.1');
+const PORT = Number(argValue('--port', process.env.FXCKMCP_PORT || '9494'));
 let TOKEN = process.env.FXCKMCP_TOKEN || argValue('--token', '');
 
 // Fail closed: never run unauthenticated.
@@ -552,40 +553,6 @@ function walkFiles(dir, out = [], depth = 0) {
   return out;
 }
 
-function globToRegExp(pattern) {
-  let raw = String(pattern || '').trim().replace(/\\/g, '/');
-  if (!raw) return /.*/i;
-  if (raw.length > 200) throw new Error('Glob pattern too long (max 200 chars)');
-  // Collapse redundant wildcards to prevent ReDoS on pathological globs
-  raw = raw.replace(/\*{3,}/g, '**');
-  const hasSlash = raw.includes('/');
-  let re = '';
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === '*') {
-      if (raw[i + 1] === '*') {
-        re += '.*';
-        i++;
-        if (raw[i + 1] === '/') i++;
-      } else {
-        re += '[^/]*';
-      }
-    } else if (ch === '?') {
-      re += '[^/]';
-    } else if ('.+^${}()|[]\\'.includes(ch)) {
-      re += '\\' + ch;
-    } else {
-      re += ch;
-    }
-  }
-  return new RegExp(hasSlash ? `^${re}$` : `(?:^|/)${re}$`, 'i');
-}
-
-function isPotentiallyCatastrophicRegex(pattern) {
-  // Guard pure-Node fallback against nested quantifiers like (a+)+, (a*)*, (a|aa)+
-  return /\([^)]*[+*][^)]*\)[+*?]|\([^)]*\{[0-9,]+\}[^)]*\)[+*?{]/.test(pattern);
-}
-
 function levenshteinFallback(a, b) {
   if (!a.length) return b.length;
   if (!b.length) return a.length;
@@ -679,6 +646,9 @@ function resolveGitRelPath(p) {
 
 const MAX_READ_BYTES = 25 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_READ_FILES_BATCH = 50;
+const MAX_READ_FILES_IMAGES = 10;
+const MAX_READ_FILES_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_TOOL_OUTPUT = 450000;
 function capText(text, limit = MAX_TOOL_OUTPUT) {
   const str = String(text ?? '');
@@ -982,22 +952,36 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { paths: { type: 'array', items: { type: 'string' } } }, required: ['paths'] },
     run: ({ paths }) => {
       const list = Array.isArray(paths) ? paths : [];
+      if (list.length > MAX_READ_FILES_BATCH) {
+        throw new Error(`Too many files in read_files (${list.length}, max ${MAX_READ_FILES_BATCH} per call)`);
+      }
       const blocks = [];
       const textParts = [];
+      let imageCount = 0;
+      let totalImageBytes = 0;
       for (const p of list) {
         try {
           const abs = resolveInProject(p);
           const ext = path.extname(abs).toLowerCase();
           if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) {
             const st = fs.statSync(abs);
-            if (st.size <= MAX_IMAGE_BYTES) {
-              const buf = fs.readFileSync(abs);
-              const mime = detectImageMime(buf, ext);
-              if (mime) {
-                blocks.push({ type: 'image', data: buf.toString('base64'), mimeType: mime });
-                textParts.push(`===== ${p} =====\n[image: ${mime}, ${buf.length} bytes]`);
-                continue;
-              }
+            if (st.size > MAX_IMAGE_BYTES) {
+              throw new Error(`Image too large (${(st.size / 1048576).toFixed(1)} MB, limit 10 MB)`);
+            }
+            if (imageCount >= MAX_READ_FILES_IMAGES) {
+              throw new Error(`Too many images in read_files (max ${MAX_READ_FILES_IMAGES} per call)`);
+            }
+            if (totalImageBytes + st.size > MAX_READ_FILES_IMAGE_BYTES) {
+              throw new Error(`Total image payload exceeds ${(MAX_READ_FILES_IMAGE_BYTES / 1048576).toFixed(0)} MB limit`);
+            }
+            const buf = fs.readFileSync(abs);
+            const mime = detectImageMime(buf, ext);
+            if (mime) {
+              imageCount++;
+              totalImageBytes += buf.length;
+              blocks.push({ type: 'image', data: buf.toString('base64'), mimeType: mime });
+              textParts.push(`===== ${p} =====\n[image: ${mime}, ${buf.length} bytes]`);
+              continue;
             }
           }
           if (ext === '.pdf' || ext === '.docx' || ext === '.xlsx' || ext === '.xlsm') {
@@ -1060,28 +1044,18 @@ const TOOLS = [
     },
     write: true,
     run: async ({ path: p, old_text, new_text, expected_replacements }) => {
+      if (typeof old_text !== 'string' || !old_text.length) throw new Error('old_text must be a non-empty string');
+      if (typeof new_text !== 'string') throw new Error('new_text must be a string');
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
       const rawText = readTextFile(abs);
       const usesCrlf = rawText.includes('\r\n');
       const expected = Math.max(1, Math.floor(Number(expected_replacements) || 1));
 
-      // Try exact match first, then normalized LF match while preserving original CRLF
-      let targetText = rawText;
-      let needle = String(old_text);
-      let replacement = String(new_text);
-      let normalized = false;
-
-      if (!targetText.includes(needle) && usesCrlf) {
-        const lfText = rawText.replace(/\r\n/g, '\n');
-        const lfNeedle = needle.replace(/\r\n/g, '\n');
-        if (lfText.includes(lfNeedle)) {
-          targetText = lfText;
-          needle = lfNeedle;
-          replacement = replacement.replace(/\r\n/g, '\n');
-          normalized = true;
-        }
-      }
+      // Always normalize CRLF files to LF before matching/replacing, then restore CRLF on write
+      const targetText = usesCrlf ? rawText.replace(/\r\n/g, '\n') : rawText;
+      const needle = usesCrlf ? old_text.replace(/\r\n/g, '\n') : old_text;
+      const replacement = usesCrlf ? new_text.replace(/\r\n/g, '\n') : new_text;
 
       // Count occurrences
       let count = 0;
@@ -1089,7 +1063,7 @@ const TOOLS = [
       let pos = 0;
       while ((idx = targetText.indexOf(needle, pos)) >= 0) {
         count++;
-        pos = idx + Math.max(1, needle.length);
+        pos = idx + needle.length;
       }
 
       if (count === 0) {
@@ -1110,9 +1084,9 @@ const TOOLS = [
       }
 
       let updated = targetText.split(needle).join(replacement);
-      if (normalized && usesCrlf) updated = updated.replace(/\n/g, '\r\n');
+      if (usesCrlf) updated = updated.replace(/\n/g, '\r\n');
       fs.writeFileSync(abs, updated, 'utf8');
-      return `Edited ${relOf(abs)} (${count} replacement${count === 1 ? '' : 's'}${normalized ? ', preserved CRLF' : ''})`;
+      return `Edited ${relOf(abs)} (${count} replacement${count === 1 ? '' : 's'}${usesCrlf ? ', preserved CRLF' : ''})`;
     }
   },
   {
@@ -1256,12 +1230,12 @@ const TOOLS = [
       if (rustFind && Array.isArray(rustFind.files)) {
         return rustFind.files.length ? rustFind.files.join('\n') : 'No files matched.';
       }
-      const re = globToRegExp(pattern);
+      const matchGlob = compileGlob(pattern);
       const files = fs.statSync(base).isDirectory() ? walkFiles(base) : [base];
       const matches = [];
       for (const f of files) {
         const rel = relOf(f);
-        if (re.test(rel)) {
+        if (matchGlob(rel)) {
           matches.push(rel);
           if (matches.length >= limit) break;
         }
@@ -1309,36 +1283,32 @@ const TOOLS = [
         return rustRes.lines.length ? rustRes.lines.join('\n') : 'No matches.';
       }
 
-      // Pure-Node fallback with ReDoS safety guard
+      // Pure-Node fallback with linear-time Thompson NFA regex & DP glob matcher
       let matcher;
       if (regex) {
-        if (isPotentiallyCatastrophicRegex(q)) {
-          throw new Error('Blocked potentially catastrophic nested-quantifier regex in fallback engine (build rust-core for linear-time regex)');
-        }
-        let re;
-        try { re = new RegExp(q, case_insensitive ? 'i' : ''); }
-        catch (err) { throw new Error(`Invalid regex: ${err.message}`); }
-        matcher = (line) => re.test(line);
+        const safeRe = compileRegex(q, { caseInsensitive: Boolean(case_insensitive) });
+        matcher = (line) => safeRe.isMatch(line);
       } else if (case_insensitive) {
         const needle = q.toLowerCase();
         matcher = (line) => line.toLowerCase().includes(needle);
       } else {
         matcher = (line) => line.includes(q);
       }
-      const fileRe = file_pattern ? globToRegExp(file_pattern) : null;
+      const fileMatcher = file_pattern ? compileGlob(file_pattern) : null;
       const files = fs.statSync(base).isDirectory() ? walkFiles(base) : [base];
       const hits = [];
       let matchCount = 0;
       for (const f of files) {
         if (matchCount >= limit) break;
         const rel = relOf(f);
-        if (fileRe && !fileRe.test(rel)) continue;
+        if (fileMatcher && !fileMatcher(rel)) continue;
         try { if (fs.statSync(f).size > 2 * 1024 * 1024) continue; } catch { continue; }
         let text; try { text = readTextFile(f); } catch { continue; }
         const lines = text.split('\n');
         const matchedIdx = [];
         for (let i = 0; i < lines.length; i++) {
-          if (matcher(lines[i])) {
+          const cleanLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+          if (matcher(cleanLine)) {
             matchedIdx.push(i);
             matchCount++;
             if (matchCount >= limit) break;
@@ -1909,8 +1879,20 @@ async function callTool(name, toolArgs) {
       toolHistory.append({ tool: name, ok: true, ms, project: projectRoot, args: toolArgs || {} });
     }
     if (result && typeof result === 'object' && Array.isArray(result.__mcpContent)) {
-      logEvent('TOOL', `${name} ok ${ms}ms blocks=${result.__mcpContent.length}`);
-      return result;
+      let remaining = MAX_TOOL_OUTPUT;
+      const cappedContent = result.__mcpContent.map((block) => {
+        if (block && block.type === 'text' && typeof block.text === 'string') {
+          if (remaining <= 0) {
+            return { ...block, text: '... [truncated to protect chat stream] ...' };
+          }
+          const capped = capText(block.text, remaining);
+          remaining = Math.max(0, remaining - block.text.length);
+          return { ...block, text: capped };
+        }
+        return block;
+      });
+      logEvent('TOOL', `${name} ok ${ms}ms blocks=${cappedContent.length}`);
+      return { ...result, __mcpContent: cappedContent };
     }
     const out = capText(String(result), MAX_TOOL_OUTPUT);
     logEvent('TOOL', `${name} ok ${ms}ms out=${Buffer.byteLength(out)}B`);
@@ -2150,6 +2132,18 @@ function authorized(req, url) {
   const rec = oauthTokens.get(sha256hex(given));
   return !!(rec && rec.type === 'access' && (!rec.exp || rec.exp > Date.now()));
 }
+function isLoopbackRemoteAddress(addr) {
+  if (!addr || typeof addr !== 'string') return false;
+  let a = addr.trim().toLowerCase();
+  const zoneIdx = a.indexOf('%');
+  if (zoneIdx >= 0) a = a.slice(0, zoneIdx);
+  if (a === '::1' || a === '0:0:0:0:0:0:0:1') return true;
+  if (a.startsWith('::ffff:')) {
+    const v4 = a.slice(7);
+    return net.isIPv4(v4) && v4.startsWith('127.');
+  }
+  return net.isIPv4(a) && a.startsWith('127.');
+}
 function isLoopbackHost(host) {
   const h = String(host || '').toLowerCase();
   return h === `127.0.0.1:${PORT}` || h === `localhost:${PORT}` || h === `[::1]:${PORT}` || h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
@@ -2159,7 +2153,7 @@ function hasTunnelHeaders(req) {
   return !!(h['cf-connecting-ip'] || h['cf-ray'] || h['x-forwarded-for'] || h['x-forwarded-host'] || h['forwarded'] || h['tailscale-user-login']);
 }
 function isLocalAdminRequest(req) {
-  return isLoopbackHost(req.headers.host) && !hasTunnelHeaders(req);
+  return isLoopbackRemoteAddress(req && req.socket && req.socket.remoteAddress) && isLoopbackHost(req.headers.host) && !hasTunnelHeaders(req);
 }
 function hostAllowed(req) {
   const h = String(req.headers.host || '').toLowerCase();
