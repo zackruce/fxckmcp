@@ -456,12 +456,32 @@ function killJob(job) {
   }
 }
 
+function isExecutableFile(p) {
+  try {
+    if (!fs.statSync(p).isFile()) return false;
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolvePosixShell() {
+  if (process.platform !== 'android') return '/bin/sh';
+  const candidates = [
+    process.env.PREFIX && path.isAbsolute(process.env.PREFIX) ? path.join(process.env.PREFIX, 'bin', 'sh') : null,
+    '/data/data/com.termux/files/usr/bin/sh',
+    '/system/bin/sh'
+  ].filter(Boolean);
+  return candidates.find(isExecutableFile) || '/bin/sh';
+}
+
 function spawnShell(command, interactive = false) {
   const stdinMode = interactive ? 'pipe' : 'ignore';
   if (process.platform === 'win32') {
     return spawn(command, [], { cwd: projectRoot, shell: true, windowsHide: true, stdio: [stdinMode, 'pipe', 'pipe'] });
   }
-  return spawn('/bin/sh', ['-c', command], { cwd: projectRoot, detached: true, stdio: [stdinMode, 'pipe', 'pipe'] });
+  return spawn(resolvePosixShell(), ['-c', command], { cwd: projectRoot, detached: true, stdio: [stdinMode, 'pipe', 'pipe'] });
 }
 
 function startJob(command) {

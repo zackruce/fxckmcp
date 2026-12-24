@@ -2,12 +2,12 @@
 //! reverse-chunk file tailing for negative `start_line`, and OS process listing.
 
 use crate::json::{obj, Json};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use std::process::Command;
 
 /// Compute Levenshtein edit distance between two character slices using O(min(a,b)) space.
@@ -166,12 +166,12 @@ pub fn tail_file(path: &Path, tail_lines: usize) -> Result<Json, String> {
     ]))
 }
 
-/// Fast cross-platform OS process list (direct `/proc` read on Linux, `ps` on macOS, `tasklist` on Windows).
+/// Fast cross-platform OS process list (direct `/proc` read on Linux/Android, `ps` on macOS, `tasklist` on Windows).
 pub fn list_processes(filter: Option<&str>, limit: usize) -> Json {
     let filter_low = filter.map(|s| s.to_ascii_lowercase());
     let mut procs: Vec<Json> = Vec::new();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(entries) = fs::read_dir("/proc") {
             let mut pids: Vec<u32> = entries
@@ -351,8 +351,22 @@ mod tests {
 
     #[test]
     fn list_processes_returns_current_pid() {
-        let res = list_processes(None, 200);
-        assert!(res.get("processes").is_some());
+        let pid = std::process::id();
+        let pid_str = pid.to_string();
+        let res = list_processes(Some(&pid_str), usize::MAX);
+        let Some(Json::Arr(procs)) = res.get("processes") else {
+            panic!("expected processes array");
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(
+            procs
+                .iter()
+                .any(|p| p.get("pid").and_then(|v| v.as_i64()) == Some(pid as i64)),
+            "expected current pid {} in process list",
+            pid
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = procs;
     }
 
     #[test]
