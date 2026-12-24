@@ -72,7 +72,7 @@
     <text x="46" y="128" class="sans" font-size="66" font-weight="900" fill="url(#titleGrad)" letter-spacing="-1.6">FxckMcp</text>
     <g transform="translate(344, 82)">
       <rect width="84" height="30" rx="15" fill="#10b981" fill-opacity="0.18" stroke="#34d399" stroke-width="1.2"/>
-      <text x="42" y="20" text-anchor="middle" class="mono" font-size="13.5" font-weight="700" fill="#a7f3d0">v2.0.4</text>
+      <text x="42" y="20" text-anchor="middle" class="mono" font-size="13.5" font-weight="700" fill="#a7f3d0">v2.0.5</text>
     </g>
     <g transform="translate(438, 82)">
       <rect width="194" height="30" rx="15" fill="#6366f1" fill-opacity="0.18" stroke="#818cf8" stroke-width="1.2"/>

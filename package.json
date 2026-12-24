@@ -1,6 +1,6 @@
 {
   "name": "fxckmcp",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "description": "Rust-accelerated, zero-npm-dependency local PC MCP server for Claude Web, ChatGPT, Gemini Web, and local AI clients — with interactive terminals, native images/PDF/DOCX/XLSX, and strict security guardrails.",
   "main": "fxckmcp.js",
   "bin": {

@@ -26,7 +26,7 @@ const crypto = require('crypto');
 
 const { createWorkspaceRegistry } = require('./lib/workspaces');
 
-let VERSION = '2.0.4';
+let VERSION = '2.0.5';
 try {
   VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || VERSION;
 } catch {}

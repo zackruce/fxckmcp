@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.0.5] — 2026-12-25
+
+Security hardening, reliability fixes, ReDoS-proof pure-JS fallback matchers, and Android/Termux support ([#7](https://github.com/zackruce/fxckmcp/pull/7), [#8](https://github.com/zackruce/fxckmcp/pull/8)) with zero new npm dependencies and zero Rust core protocol changes.
+
+### Security & Hardening (PR #7)
+- **Loopback TCP peer verification (`server.js`, `Dockerfile`, `SECURITY.md`):** Added `isLoopbackRemoteAddress(addr)` requiring actual loopback TCP peer addresses (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`) on `/`, `/dashboard`, `/health`, and `/api/*` so remote peers spoofing `Host: 127.0.0.1` always receive `404` while authenticated `/mcp` routes continue working. Aligned `--host`/`--port` CLI precedence over `FXCKMCP_HOST`/`FXCKMCP_PORT` and removed hardcoded `FXCKMCP_PORT` from `Dockerfile`.
+- **Linear-time NFA regex & DP glob fallback (`lib/safe-matcher.js`, `server.js`):** Replaced native `RegExp` execution in pure-JS fallback paths for `find_files` and `search_files` with a zero-dependency Thompson NFA regex engine (4096-instruction cap, literal-prefix prefilter, fail-fast rejection of backreferences/lookarounds) and dynamic-programming glob matcher mirroring `rust-core`.
+
+### Reliability & Output Safety (PR #7)
+- **`edit_file` safety & CRLF integrity (`server.js`):** Rejects empty/non-string `old_text` (preventing `indexOf('')` event-loop freezes) and non-string `new_text`; unconditionally normalizes and restores CRLF endings to prevent mixed line endings.
+- **Batch & output caps (`server.js`):** Enforced `read_files` batch limits (`50` files, `10` images, `20 MB` total image bytes), prevented oversized images from falling through to text reads, and applied the shared `450,000`-char `capText` budget across `__mcpContent` text blocks while preserving image blocks.
+- **Fresh-clone test accuracy (`test/stress_test.js`, `.github/workflows/ci.yml`):** Detects live Rust availability via `GET /health` (`rust.available`) and adds `node --check lib/safe-matcher.js` to CI.
+
+### Platform Support (PR #8)
+- **Android / Termux support (`rust-core/src/ops.rs`, `server.js`):** Enabled `/proc`-based `list_processes` on Android (removing unused-code warnings and tightening `list_processes_returns_current_pid`), and updated `spawnShell()` to resolve Termux/Android POSIX `sh` paths (`$PREFIX/bin/sh`, `/data/data/com.termux/files/usr/bin/sh`, `/system/bin/sh`) without changing Linux, macOS, or Windows behavior.
+
+---
+
 ## [2.0.4] — 2026-12-21
 
 Dashboard UX overhaul making setup cleaner and more approachable for first-time users, with an always-visible **Owner Server Token** and one-click copy.

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zackruce/fxckmcp/releases/latest"><img src="https://img.shields.io/badge/Release-v2.0.4-22c55e.svg?logo=github&logoColor=white" alt="Release v2.0.4"></a>
+  <a href="https://github.com/zackruce/fxckmcp/releases/latest"><img src="https://img.shields.io/badge/Release-v2.0.5-22c55e.svg?logo=github&logoColor=white" alt="Release v2.0.5"></a>
   <a href="https://github.com/zackruce/fxckmcp/actions/workflows/ci.yml"><img src="https://github.com/zackruce/fxckmcp/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/AI%20Ready-AGENTS.md%20%7C%20llms.txt-a855f7.svg" alt="AI Ready"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-7c5cff.svg" alt="MIT License"></a>
@@ -95,7 +95,7 @@ FxckMcp runs on **Node.js 18 or newer** with **zero external packages**.
 ### Step 2: Download FxckMcp (Pick One Method)
 
 #### Method A — Download ZIP (Easiest if you don't have Git)
-1. Go to **[GitHub Releases (`v2.0.4`)](https://github.com/zackruce/fxckmcp/releases/latest)** and download **Source code (zip)**.
+1. Go to **[GitHub Releases (`v2.0.5`)](https://github.com/zackruce/fxckmcp/releases/latest)** and download **Source code (zip)**.
 2. Unzip it somewhere easy to find — for example `C:\fxckmcp` on Windows or `~/fxckmcp` on macOS/Linux.
 3. Open **PowerShell** / **Terminal** and go into that folder:
    ```bash
@@ -408,8 +408,8 @@ node fxckmcp.js uninstall-autostart           # Remove 24x7 headless boot servic
 npm run build:rust
 
 # Optional: run inside a non-root Docker sandbox
-docker build -t fxckmcp:2.0.4 .
-docker run --rm -p 127.0.0.1:9494:9494 -v "$(pwd):/workspace" fxckmcp:2.0.4
+docker build -t fxckmcp:2.0.5 .
+docker run --rm -p 127.0.0.1:9494:9494 -v "$(pwd):/workspace" fxckmcp:2.0.5
 ```
 
 | Flag | Description |
